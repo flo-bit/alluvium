@@ -30,6 +30,30 @@ Exports answer 503 until it publishes.
 Watch `/alluvium/health`. It measures the age of the snapshot's last event,
 so it fails when builds fail and also when Jetstream stops receiving events.
 
+## Snapshot format
+
+Builds write format 2 (see [Snapshots](snapshots.md)) and convert a
+format 1 snapshot in one hourly build, once there is room. To run that
+conversion by hand while watching the disk:
+
+```sh
+systemctl stop alluvium-build.timer
+df -h /                                 # needs the snapshot's du plus 3 % and 3 GB
+systemctl start alluvium-build          # logs "changing the snapshot format"
+systemctl start alluvium-build.timer
+```
+
+To go back to a binary that only reads format 1, convert first, with the
+new binary still installed:
+
+1. Set `ALLUVIUM_SNAPSHOT_FORMAT=1` in `/etc/alluvium/alluvium.env`.
+2. Wait for a build that reports `"format": 1` in `build.json`, and for
+   the build after it, which removes the last format 2 snapshot.
+3. Then install the old binary and restart `alluvium`.
+
+An old binary that finds a format 2 snapshot serves nothing (503) and
+builds from scratch.
+
 The ingest filter is permanent for what it drops: widening it later means a
 new backfill.
 
@@ -82,6 +106,8 @@ before:
 | Hourly build (66,000 events) | 2 min, 34 CPU-seconds, 0.5 GB resident |
 | What it rewrites (format 1) | 5.2 GB in 575 collections; 2.6 GB in 32,400 hard-linked |
 | Frames it re-encodes | 28% of the changed collections' frames; the rest are copied |
+| Export, zstd | 1 GB/s of stored bytes (1.7M `fm.teal.feed.play` records in 0.15 s) |
+| Export, gzip | 300 MB/s of JSON, one core |
 
 The 18:07 build of 2026-11-30 (215,000 events, 443 collections changed),
 replayed on the Mac from the same snapshot: before this change (format 1,
@@ -93,8 +119,6 @@ the production build), and with it (format 2):
 | Hard-linked | 1.8 GB | 9.5 GB |
 | Frames encoded, copied or linked | 25,749 and 17,792 | 2,855 and 40,686 |
 | Time | 3 min 16 s | 1 min 23 s |
-| Export, zstd | 1 GB/s of stored bytes (1.7M `fm.teal.feed.play` records in 0.15 s) |
-| Export, gzip | 300 MB/s of JSON, one core |
 
 - **Disk**: a build hard-links every frame it keeps from the current
   snapshot (format 2, see [Snapshots](snapshots.md)), so two snapshots
@@ -102,7 +126,10 @@ the production build), and with it (format 2):
   0.7 GB per hourly build on a 10.3 GB snapshot. A build from scratch, or
   one that changes the format, writes a whole snapshot beside the current
   one; the build checks for that space before it changes the format. The
-  snapshot before the current one is removed when a build starts.
+  snapshot before the current one is removed when a build starts, unless
+  an export is still reading it; then the next build removes it. An export
+  whose client accepts nothing for two minutes (`ALLUVIUM_WRITE_TIMEOUT`)
+  is ended, so that a stalled client cannot keep a snapshot on disk.
 - **Memory**: a build from scratch is the expensive one. The Jetstream
   client holds the archive segment it is decoding and the next one (about
   270 MB each), and the sorter 128 MiB. Hourly builds read the live tail and

@@ -50,9 +50,14 @@ wastes part of a block (about 0.25 GB per snapshot).
 `ALLUVIUM_SNAPSHOT_FORMAT=1`), and reads both. A build that changes the
 format rewrites every collection, about the size of a snapshot, without
 downtime: the current snapshot is served until the new one publishes. It
-first checks for free space of the snapshot's size plus 3 percent and
-1.5 GB; with less, it writes the current format again, logs a warning,
-and tries at the next build. Any other version is rebuilt from scratch.
+first checks for free space of the current snapshot's size on disk (`du`,
+hidden records and `accounts.zst` included) plus 3 percent and 3 GB; with
+less, it writes the current format again, logs a warning, and tries at the
+next build. A conversion that runs out of space leaves
+`.conversion-no-space` in the snapshots directory and is not tried again
+for six hours. Any other version is rebuilt from scratch. See
+[Deploy](deploy.md) for running a conversion by hand and for going back
+to a binary that only reads format 1.
 
 How events fold into records:
 

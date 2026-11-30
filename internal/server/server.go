@@ -30,6 +30,9 @@ type Server struct {
 	// MaxAge is how old the snapshot's last event may be before the
 	// service reports itself unhealthy. Zero means three hours.
 	MaxAge time.Duration
+	// WriteTimeout ends an export whose client accepts nothing for this
+	// long. Zero means two minutes.
+	WriteTimeout time.Duration
 
 	started time.Time
 
@@ -53,6 +56,9 @@ func (s *Server) Handler() http.Handler {
 	s.usage = map[string]*Usage{}
 	if s.MaxAge <= 0 {
 		s.MaxAge = 3 * time.Hour
+	}
+	if s.WriteTimeout <= 0 {
+		s.WriteTimeout = 2 * time.Minute
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /export", s.handleExport)

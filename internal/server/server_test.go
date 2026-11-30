@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -310,6 +311,30 @@ func TestExportExcluded(t *testing.T) {
 	}
 }
 
+// An index that lost whole lines would export fewer records with a
+// matching end line; the manifest's count catches it.
+func TestExportTruncatedIndex(t *testing.T) {
+	root := t.TempDir()
+	publish(t, root, fixture(), time.Minute)
+	snap, _ := snapshot.Current(root)
+	c, _ := snap.Collection("x.app.post")
+	idx := strings.TrimSuffix(snap.DataPath(c), ".zst") + ".idx"
+	raw, _ := os.ReadFile(idx)
+	lines := strings.SplitAfter(string(raw), "\n")
+	if err := os.WriteFile(idx, []byte(strings.Join(lines[:len(lines)-2], "")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv := newTestServer(t, &Server{Root: root})
+	res, err := http.Get(srv.URL + "/export?collection=x.app.post")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusInternalServerError {
+		t.Errorf("status %d", res.StatusCode)
+	}
+}
+
 // An export that began before a build replaced its snapshot finishes from
 // it: the build leaves a snapshot an export holds for the next one to
 // remove.
@@ -351,6 +376,41 @@ func TestExportOutlivesItsSnapshot(t *testing.T) {
 	}
 	if got := strings.Split(strings.TrimSuffix(string(first)+string(rest), "\n"), "\n"); !slices.Equal(got, want) {
 		t.Fatalf("got %d lines, want %d", len(got), len(want))
+	}
+}
+
+// A client that stops reading is cut off, and its snapshot released.
+func TestExportWriteTimeout(t *testing.T) {
+	root := t.TempDir()
+	var events []jetstream.Event
+	for i := range 100_000 {
+		events = append(events, put(fmt.Sprintf("did:plc:%06d", i), "x.app.post", "1"))
+	}
+	publish(t, root, events, time.Minute)
+	srv := newTestServer(t, &Server{Root: root, WriteTimeout: 300 * time.Millisecond})
+	req, _ := http.NewRequest("GET", srv.URL+"/export?collection=x.app.post", nil)
+	req.Header.Set("Accept-Encoding", "identity")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	time.Sleep(2 * time.Second) // not reading
+	snap, _ := snapshot.Current(root)
+	release, err := snap.Hold()
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	// The snapshot is free once the export has given up: Prune would
+	// remove it.
+	f, _ := os.Open(snap.Dir)
+	defer func() { _ = f.Close() }()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Errorf("the stalled export still holds its snapshot: %v", err)
+	}
+	if _, err := io.ReadAll(res.Body); err == nil {
+		t.Error("a stalled export completed")
 	}
 }
 

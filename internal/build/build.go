@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"iter"
 	"log/slog"
 	"os"
@@ -86,9 +87,9 @@ type Config struct {
 	// clients can tell an excluded collection from an empty one.
 	Excludes []string
 	// Format is the snapshot format version to write; zero means
-	// snapshot.Version. Format 2 needs room for a whole snapshot when the
-	// current one is in format 1; without it the build writes format 1
-	// once more and says so.
+	// snapshot.Version. Changing format needs room for a whole snapshot
+	// beside the current one; without it the build writes the current
+	// format once more and says so (see chooseFormat).
 	Format int
 	// SortMemory bounds the events held in memory before they are spilled
 	// to disk, in bytes. Zero means 128 MiB.
@@ -177,6 +178,8 @@ type builder struct {
 	out     string // the snapshot being written
 	format  int    // of the snapshot being written
 	split   bool   // format 2: a file per frame
+	// converting is set when this build changes the format.
+	converting bool
 
 	records  *extsort.Sorter // (key, seq) -> op, line
 	dids     *extsort.Sorter // (did, seq) -> kind
@@ -234,6 +237,14 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	}
 	err = b.run(ctx)
 	_ = os.RemoveAll(b.scratch)
+	if b.converting && errors.Is(err, syscall.ENOSPC) {
+		// Retrying every hour would fill the disk every hour, and
+		// Jetstream writes to the same disk.
+		if f, cerr := os.Create(filepath.Join(cfg.Root, noSpaceMarker)); cerr == nil {
+			_ = f.Close()
+		}
+		b.log.Error("the format conversion ran out of space; not retrying it for a while", "backoff", conversionBackoff.String())
+	}
 	report.Finished = cfg.Now().UTC()
 	report.Seconds = report.Finished.Sub(report.Started).Seconds()
 	report.OK = err == nil
@@ -326,35 +337,83 @@ func (b *builder) run(ctx context.Context) error {
 
 // chooseFormat settles the format of the new snapshot. Changing format
 // rewrites every collection, so the new snapshot must fit beside the
-// current one, with a margin for the archive and the build's sorted runs.
-// When it would not, the build keeps the current format and says so.
+// current one, with a margin for the build's sorted runs and the archive's
+// growth meanwhile. When it would not, or when a conversion ran out of
+// space less than conversionBackoff ago, the build keeps the current
+// format and says so.
 func (b *builder) chooseFormat() error {
 	b.format = b.cfg.Format
 	if b.prev != nil && b.prev.Manifest.Version != b.format {
-		// The whole snapshot is written again: its frames, about 3 percent
-		// more for the blocks frame files leave partly empty and the hidden
-		// records, and a margin for the sorted runs, accounts.zst and the
-		// archive's growth meanwhile.
-		var bytes uint64
-		for _, c := range b.prev.Manifest.Collections {
-			bytes += uint64(c.Bytes)
-		}
-		need := bytes + bytes*3/100 + 1536<<20
-		free, err := freeSpace(b.cfg.Root)
-		if err != nil {
-			return err
-		}
-		if free < need {
-			b.log.Warn("not enough free space to change the snapshot format; keeping it",
-				"current", b.prev.Manifest.Version, "wanted", b.format, "free", free, "need", need)
+		keep := func(reason string, args ...any) {
+			b.log.Warn("keeping the snapshot format: "+reason,
+				append([]any{"current", b.prev.Manifest.Version, "wanted", b.format}, args...)...)
 			b.format = b.prev.Manifest.Version
+		}
+		marker := filepath.Join(b.cfg.Root, noSpaceMarker)
+		if fi, err := os.Stat(marker); err == nil && b.cfg.Now().Sub(fi.ModTime()) < conversionBackoff {
+			keep("a conversion ran out of space recently", "since", fi.ModTime())
 		} else {
-			b.log.Info("changing the snapshot format", "from", b.prev.Manifest.Version, "to", b.format, "free", free, "need", need)
+			size, err := diskUsage(b.prev.Dir)
+			if err != nil {
+				return err
+			}
+			// Format 2 leaves part of a block empty per frame, about
+			// 3 percent at production's frame sizes.
+			need := size + size*3/100 + conversionMargin
+			free, err := freeSpace(b.cfg.Root)
+			if err != nil {
+				return err
+			}
+			if free < need {
+				keep("not enough free space", "free", free, "need", need)
+			} else {
+				b.converting = true
+				b.log.Info("changing the snapshot format", "from", b.prev.Manifest.Version, "to", b.format, "free", free, "need", need)
+			}
 		}
 	}
 	b.split = b.format >= 2
 	b.report.Format = b.format
 	return nil
+}
+
+const (
+	// conversionMargin is free space a format conversion leaves for the
+	// build's sorted runs and accounts, and for the Jetstream archive,
+	// which shares the disk.
+	conversionMargin = 3 << 30
+	// noSpaceMarker, in the snapshots root, records when a conversion
+	// failed for lack of space; conversions wait conversionBackoff after.
+	noSpaceMarker     = ".conversion-no-space"
+	conversionBackoff = 6 * time.Hour
+)
+
+// diskUsage is the space the files under dir take on disk, each inode
+// counted once: a snapshot shares most of its files with the one before.
+// Tests replace it.
+var diskUsage = func(dir string) (uint64, error) {
+	seen := map[uint64]bool{}
+	var total uint64
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			total += uint64(info.Size())
+			return nil
+		}
+		if !seen[uint64(st.Ino)] {
+			seen[uint64(st.Ino)] = true
+			total += uint64(st.Blocks) * 512
+		}
+		return nil
+	})
+	return total, err
 }
 
 // freeSpace is the space available to unprivileged users on dir's

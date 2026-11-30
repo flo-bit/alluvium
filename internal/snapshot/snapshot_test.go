@@ -192,11 +192,11 @@ func TestFile(t *testing.T) {
 			_ = f.Close()
 		}
 	}
-	// Files and LinkFiles carry a collection over whole.
+	// LinkFiles carries a collection over whole.
 	for _, src := range []*File{one, split} {
 		to := filepath.Join(t.TempDir(), "z.zst")
-		if err := LinkFiles(src.path, to, src.split); err != nil {
-			t.Fatal(err)
+		if n, err := LinkFiles(src.path, to, src.split); err != nil || n != int64(len(whole)) {
+			t.Fatalf("linked %d bytes, %v", n, err)
 		}
 		f, err := OpenFile(to, src.split)
 		if err != nil {
@@ -207,8 +207,44 @@ func TestFile(t *testing.T) {
 		}
 		_ = f.Close()
 	}
-	if err := LinkFiles(filepath.Join(t.TempDir(), "none.zst"), filepath.Join(t.TempDir(), "n.zst"), true); !errors.Is(err, os.ErrNotExist) {
+	if _, err := LinkFiles(filepath.Join(t.TempDir(), "none.zst"), filepath.Join(t.TempDir(), "n.zst"), true); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("linking nothing: %v", err)
+	}
+}
+
+// A frame file missing, or an index that is damaged, is an error when
+// linking and opening, not a shorter collection.
+func TestDamagedCollection(t *testing.T) {
+	records := testRecords(300)
+	f := writeFileSplit(t, records, true)
+	if err := os.Remove(f.framePath(1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LinkFiles(f.path, filepath.Join(t.TempDir(), "z.zst"), true); err == nil {
+		t.Error("linked a collection with a frame missing")
+	}
+
+	f = writeFileSplit(t, records, true)
+	idx := IndexPath(f.path)
+	raw, _ := os.ReadFile(idx)
+	lines := strings.SplitAfter(string(raw), "\n")
+	for name, damaged := range map[string]string{
+		"empty":          "",
+		"zero length":    strings.Replace(lines[0], `"length":`, `"length":0,"x":`, 1) + strings.Join(lines[1:], ""),
+		"negative":       strings.Replace(lines[0], `"length":`, `"length":-5,"x":`, 1) + strings.Join(lines[1:], ""),
+		"out of order":   lines[1] + lines[0] + strings.Join(lines[2:], ""),
+		"cut mid-line":   string(raw[:len(raw)-10]),
+		"duplicate line": lines[0] + strings.Join(lines, ""),
+	} {
+		if err := os.WriteFile(idx, []byte(damaged), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenFile(f.path, true); err == nil {
+			t.Errorf("%s index opened", name)
+		}
+		if _, err := LinkFiles(f.path, filepath.Join(t.TempDir(), "z.zst"), true); err == nil {
+			t.Errorf("%s index linked", name)
+		}
 	}
 }
 

@@ -6,7 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"os"
+	"fmt"
 	"sort"
 
 	"github.com/flo-bit/alluvium/internal/snapshot"
@@ -176,18 +176,29 @@ func (b *builder) mergeCollections(ctx context.Context) ([]snapshot.Collection, 
 
 // link carries an unchanged collection over from the previous snapshot,
 // which is in the format being written.
+//
+// The manifest says which of data/ and hidden/ hold the collection; a file
+// missing from either is damage, and fails the build rather than being
+// carried into every later snapshot.
 func (b *builder) link(c snapshot.Collection) error {
 	next := snapshot.Snapshot{Dir: b.out}
-	for _, pair := range [][2]string{
-		{b.prev.DataPath(c), next.DataPath(c)},
-		{b.prev.HiddenPath(c), next.HiddenPath(c)},
+	for _, kind := range []struct {
+		records  uint64
+		from, to string
+	}{
+		{c.Records, b.prev.DataPath(c), next.DataPath(c)},
+		{c.Hidden, b.prev.HiddenPath(c), next.HiddenPath(c)},
 	} {
-		if err := snapshot.LinkFiles(pair[0], pair[1], b.split); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+		if kind.records == 0 {
+			continue
 		}
+		n, err := snapshot.LinkFiles(kind.from, kind.to, b.split)
+		if err != nil {
+			return fmt.Errorf("link %s: %w", c.NSID, err)
+		}
+		b.report.BytesLinked += n
 	}
 	b.report.CollectionsLinked++
-	b.report.BytesLinked += c.Bytes
 	return nil
 }
 

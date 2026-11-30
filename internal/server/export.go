@@ -32,6 +32,11 @@ func open(snap *snapshot.Snapshot, c snapshot.Collection, after *snapshot.Key) (
 	if err != nil {
 		return nil, err
 	}
+	// The end line's count comes from the index; it must be the manifest's.
+	if n := f.Records(0); n != c.Records {
+		_ = f.Close()
+		return nil, fmt.Errorf("index of %s lists %d records, the manifest %d", c.NSID, n, c.Records)
+	}
 	p := &part{file: f}
 	if after != nil && after.Collection == c.NSID {
 		// The record, if it still exists, is in the last frame that
@@ -61,12 +66,20 @@ func open(snap *snapshot.Snapshot, c snapshot.Collection, after *snapshot.Key) (
 	return p, nil
 }
 
+// countingWriter counts what an export sends, and gives each write a
+// deadline: a client that stops reading would otherwise hold its snapshot,
+// and the disk under it, for as long as it keeps the connection open.
 type countingWriter struct {
-	w io.Writer
-	n uint64
+	w       io.Writer
+	rc      *http.ResponseController
+	timeout time.Duration
+	n       uint64
 }
 
 func (c *countingWriter) Write(p []byte) (int, error) {
+	if c.rc != nil {
+		_ = c.rc.SetWriteDeadline(time.Now().Add(c.timeout))
+	}
 	n, err := c.w.Write(p)
 	c.n += uint64(n)
 	return n, err
@@ -174,7 +187,7 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	h.Set("Cache-Control", "no-store")
 	h.Set("Vary", "Accept-Encoding")
 
-	counted := &countingWriter{w: w}
+	counted := &countingWriter{w: w, rc: http.NewResponseController(w), timeout: s.WriteTimeout}
 	switch accept := r.Header.Get("Accept-Encoding"); {
 	case strings.Contains(accept, "zstd"):
 		h.Set("Content-Encoding", "zstd")

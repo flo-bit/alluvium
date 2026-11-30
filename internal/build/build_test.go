@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -640,19 +641,81 @@ func TestFormats(t *testing.T) {
 		}
 	}
 
-	// Not enough space: format 1 stays, and is converted once there is.
-	defer func(f func(string) (uint64, error)) { freeSpace = f }(freeSpace)
-	freeSpace = func(string) (uint64, error) { return 1 << 30, nil }
+	// The space a conversion needs: the snapshot's size on disk plus the
+	// margin. With less, format 1 stays, and is converted once there is.
 	root := t.TempDir()
 	build(root, 9000, 1)
+	snap, _ := snapshot.Current(root)
+	size, err := diskUsage(snap.Dir)
+	if err != nil || size < 100<<10 {
+		t.Fatalf("disk usage %d, %v", size, err)
+	}
+	defer func(f func(string) (uint64, error)) { freeSpace = f }(freeSpace)
+	freeSpace = func(string) (uint64, error) { return size + conversionMargin, nil }
 	if report := build(root, 12000, 2); report.Format != 1 {
 		t.Errorf("converted without space: %+v", report)
 	}
-	freeSpace = func(string) (uint64, error) { return 1 << 40, nil }
+	freeSpace = func(string) (uint64, error) { return size*2 + conversionMargin, nil }
 	if report := build(root, len(events), 2); report.Format != 2 {
 		t.Errorf("did not convert: %+v", report)
 	}
 	sameTree(t, "converted late", tree(t, root), want[2])
+}
+
+// diskUsage counts a file linked twice once.
+func TestDiskUsage(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a"), make([]byte, 100<<10), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	one, _ := diskUsage(dir)
+	if err := os.Link(filepath.Join(dir, "a"), filepath.Join(dir, "b")); err != nil {
+		t.Fatal(err)
+	}
+	if two, _ := diskUsage(dir); one < 100<<10 || two != one {
+		t.Errorf("one file %d bytes, linked twice %d", one, two)
+	}
+}
+
+// A conversion that runs out of space is not retried for a while; the
+// current snapshot stays.
+func TestConversionBackoff(t *testing.T) {
+	events := randomEvents(3000)
+	root := t.TempDir()
+	clock := time.Unix(1_800_000_000, 0)
+	build := func(through, format int, source Source) (*Report, error) {
+		return Run(context.Background(), Config{
+			Root: root, Source: source, Through: uint64(through), Format: format,
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Now: func() time.Time { return clock },
+		})
+	}
+	if _, err := build(1000, 1, source(events)); err != nil {
+		t.Fatal(err)
+	}
+	// A source that fails like a full disk, after the format is chosen.
+	full := func(ctx context.Context, after uint64) iter.Seq2[[]jetstream.Event, error] {
+		return func(yield func([]jetstream.Event, error) bool) {
+			yield(nil, fmt.Errorf("%w: write: %w", jetstream.ErrFatal, syscall.ENOSPC))
+		}
+	}
+	if report, err := build(2000, 2, full); err == nil || report.Format != 2 {
+		t.Fatalf("report %+v, err %v", report, err)
+	}
+	marker := filepath.Join(root, noSpaceMarker)
+	if err := os.Chtimes(marker, clock, clock); err != nil {
+		t.Fatalf("no marker: %v", err)
+	}
+	clock = clock.Add(conversionBackoff - time.Minute)
+	if report, err := build(2000, 2, source(events)); err != nil || report.Format != 1 {
+		t.Fatalf("converted during the backoff: %+v, %v", report, err)
+	}
+	clock = clock.Add(2 * time.Minute)
+	if report, err := build(3000, 2, source(events)); err != nil || report.Format != 2 {
+		t.Fatalf("did not convert after the backoff: %+v, %v", report, err)
+	}
+	if id, _ := snapshot.CurrentID(root); id != "3000" {
+		t.Errorf("current is %s", id)
+	}
 }
 
 // Events that cannot become export lines are dropped, not exported broken.
@@ -954,5 +1017,94 @@ func TestCopiesAtFrameEdges(t *testing.T) {
 			t.Fatalf("case %d: accounts %q, want %q", n, got, want)
 		}
 		sameTree(t, fmt.Sprint("case ", n), tree(t, incremental), tree(t, full))
+	}
+}
+
+// A frame file missing from the current snapshot fails the next build
+// instead of being carried into it.
+func TestMissingFrameFailsTheBuild(t *testing.T) {
+	events := randomEvents(5000)
+	events = number(append(events, put("did:plc:new", "y.other", "1", "elsewhere")))
+	root := t.TempDir()
+	run(t, root, events, len(events)-1)
+	snap, _ := snapshot.Current(root)
+	c, _ := snap.Collection("x.big")
+	frame := strings.TrimSuffix(snap.DataPath(c), ".zst") + "-000001.zst"
+	if err := os.Remove(frame); err != nil {
+		t.Fatal(err)
+	}
+	// The next build does not touch x.big, so it would link it.
+	_, err := Run(context.Background(), Config{
+		Root: root, Source: source(events), Through: uint64(len(events)),
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err == nil || !strings.Contains(err.Error(), "x.big") {
+		t.Fatalf("err = %v", err)
+	}
+	if id, _ := snapshot.CurrentID(root); id != snap.ID {
+		t.Errorf("published %s", id)
+	}
+}
+
+// Chains of incremental builds over accounts that span many frames, with
+// every kind of change: puts, range deletions, an account's last record
+// deleted, hide, unhide, delete, sync, new accounts. Each step must equal
+// a build from scratch, accounts included.
+func TestChainsOverLongAccounts(t *testing.T) {
+	filler := strings.Repeat("lorem ipsum ", 30)
+	dids := []string{"did:plc:a", "did:plc:b", "did:plc:c", "did:plc:d", "did:plc:e", "did:plc:f"}
+	r := rand.New(rand.NewPCG(7, 8))
+	var events []jetstream.Event
+	for _, did := range dids {
+		for i := range 50 + r.IntN(250) {
+			events = append(events, put(did, "x.post", fmt.Sprintf("r%04d", i*2), did+filler))
+		}
+	}
+	steps := []int{len(events)}
+	for range 24 {
+		for range 1 + r.IntN(5) {
+			did := dids[r.IntN(len(dids))]
+			switch r.IntN(9) {
+			case 0:
+				events = append(events, put(did, "x.post", fmt.Sprintf("r%04d", r.IntN(600)), "new"))
+			case 1:
+				from := r.IntN(300)
+				for i := from; i < from+r.IntN(120); i++ {
+					events = append(events, del(did, "x.post", fmt.Sprintf("r%04d", i*2)))
+				}
+			case 2:
+				for i := range 300 {
+					events = append(events, del(did, "x.post", fmt.Sprintf("r%04d", i*2)))
+				}
+			case 3:
+				events = append(events, status(did, false, "deactivated"))
+			case 4:
+				events = append(events, status(did, true, ""))
+			case 5:
+				events = append(events, status(did, false, "deleted"))
+			case 6:
+				events = append(events, sync(did), put(did, "x.post", "r0001", "after sync"))
+			case 7:
+				events = append(events, put(did+"0", "x.post", fmt.Sprintf("n%d", r.IntN(3)), "new account"))
+			default:
+				events = append(events, put(did, "x.other", "1", "elsewhere"))
+			}
+		}
+		steps = append(steps, len(events))
+	}
+	events = number(events)
+	root := t.TempDir()
+	for i, at := range steps {
+		run(t, root, events, at)
+		if i%6 != 5 && i != len(steps)-1 {
+			continue
+		}
+		full := t.TempDir()
+		run(t, full, events, at)
+		equal(t, read(t, root), fold(events[:at]))
+		sameTree(t, fmt.Sprint("step ", i), tree(t, root), tree(t, full))
+		if got, want := accounts(t, root), accounts(t, full); !slices.Equal(got, want) {
+			t.Fatalf("step %d: accounts %q, want %q", i, got, want)
+		}
 	}
 }

@@ -63,11 +63,19 @@ func envDuration(key string, fallback time.Duration) time.Duration {
 	return fallback
 }
 
+// envInt reads an integer setting. A value that is set but is not a
+// number stops the program rather than silently meaning the default.
 func envInt(key string, fallback int) int {
-	if n, err := strconv.Atoi(os.Getenv(key)); err == nil {
-		return n
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback
 	}
-	return fallback
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s=%q is not a number\n", key, v)
+		os.Exit(2)
+	}
+	return n
 }
 
 func splitList(s string) []string {
@@ -87,9 +95,11 @@ func runServe(ctx context.Context, logger *slog.Logger, args []string) error {
 	tokens := fs.String("tokens-file", env("ALLUVIUM_TOKENS_FILE", ""), `file of "name token" lines; when set, exports require a token`)
 	maxAge := fs.Duration("max-age", envDuration("ALLUVIUM_MAX_AGE", 3*time.Hour), "age of the snapshot's last event beyond which /alluvium/health fails")
 	debugAddr := fs.String("debug-addr", env("ALLUVIUM_DEBUG_ADDR", ""), "listen address for net/http/pprof; keep it on localhost")
+
+	writeTimeout := fs.Duration("write-timeout", envDuration("ALLUVIUM_WRITE_TIMEOUT", 2*time.Minute), "end an export whose client accepts nothing for this long")
 	_ = fs.Parse(args)
 
-	srv := &server.Server{Root: *snapshots, Logger: logger.With("component", "http"), TokensFile: *tokens, MaxAge: *maxAge}
+	srv := &server.Server{Root: *snapshots, Logger: logger.With("component", "http"), TokensFile: *tokens, MaxAge: *maxAge, WriteTimeout: *writeTimeout}
 	httpServer := &http.Server{Addr: *addr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 
 	debug(*debugAddr, logger)

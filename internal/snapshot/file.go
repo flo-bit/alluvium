@@ -230,44 +230,31 @@ func framePath(path string, i int) string {
 	return fmt.Sprintf("%s-%06d.zst", strings.TrimSuffix(path, ".zst"), i)
 }
 
-// Files lists the files of the collection at path, index first: the
-// index and its one file or, split, a file per frame. It reads the index
-// for the number of frames. LinkFiles hard-links them to another path.
-func Files(path string, split bool) ([]string, error) {
-	files := []string{IndexPath(path)}
-	if !split {
-		return append(files, path), nil
-	}
-	frames, err := readIndex(IndexPath(path))
-	if err != nil {
-		return nil, err
-	}
-	for i := range frames {
-		files = append(files, framePath(path, i))
-	}
-	return files, nil
-}
-
 // LinkFiles hard-links every file of the collection at from to the same
-// collection at to. It reports os.ErrNotExist if there is none.
-func LinkFiles(from, to string, split bool) error {
-	src, err := Files(from, split)
+// collection at to, after checking the index (see readIndex), and returns
+// the bytes of its frames. Any file missing is an error.
+func LinkFiles(from, to string, split bool) (int64, error) {
+	frames, err := readIndex(IndexPath(from))
 	if err != nil {
-		return err
+		return 0, err
 	}
-	dst := []string{IndexPath(to), to}
-	if split {
-		dst = dst[:1]
-		for i := range len(src) - 1 {
-			dst = append(dst, framePath(to, i))
+	src, dst := []string{IndexPath(from)}, []string{IndexPath(to)}
+	var bytes int64
+	for i, fr := range frames {
+		bytes += fr.Length
+		if split {
+			src, dst = append(src, framePath(from, i)), append(dst, framePath(to, i))
 		}
+	}
+	if !split {
+		src, dst = append(src, from), append(dst, to)
 	}
 	for i := range src {
 		if err := os.Link(src[i], dst[i]); err != nil {
-			return err
+			return 0, err
 		}
 	}
-	return nil
+	return bytes, nil
 }
 
 // IndexPath is the index of the collection at path (<base>.zst).
@@ -284,6 +271,9 @@ func writeIndex(path string, frames []Frame) error {
 	return os.WriteFile(path, buf.Bytes(), 0o644)
 }
 
+// readIndex reads an index and checks what can be checked without the
+// frames: it is not empty, every frame has bytes and records, and the
+// frames' first keys ascend.
 func readIndex(path string) ([]Frame, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -296,7 +286,16 @@ func readIndex(path string) ([]Frame, error) {
 		if err := dec.Decode(&fr); err != nil {
 			return nil, fmt.Errorf("snapshot: %s: %w", path, err)
 		}
+		if fr.Length <= 0 || fr.Records <= 0 || fr.Offset < 0 {
+			return nil, fmt.Errorf("snapshot: %s: frame %d has %d bytes and %d records", path, len(frames), fr.Length, fr.Records)
+		}
+		if n := len(frames); n > 0 && cmp.Or(strings.Compare(frames[n-1].DID, fr.DID), strings.Compare(frames[n-1].Rkey, fr.Rkey)) >= 0 {
+			return nil, fmt.Errorf("snapshot: %s: frame %d does not follow frame %d", path, n, n-1)
+		}
 		frames = append(frames, fr)
+	}
+	if len(frames) == 0 {
+		return nil, fmt.Errorf("snapshot: %s lists no frames", path)
 	}
 	return frames, nil
 }
