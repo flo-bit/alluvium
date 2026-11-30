@@ -132,7 +132,12 @@ func (b *builder) mergeCollections(ctx context.Context) ([]snapshot.Collection, 
 
 	var prev []snapshot.Collection
 	if b.prev != nil {
-		prev = b.prev.Manifest.Collections
+		// Collections excluded since the previous snapshot are dropped.
+		for _, c := range b.prev.Manifest.Collections {
+			if !snapshot.Excluded(b.cfg.Excludes, c.NSID) {
+				prev = append(prev, c)
+			}
+		}
 	}
 	var out []snapshot.Collection
 	for len(prev) > 0 || d.ok {

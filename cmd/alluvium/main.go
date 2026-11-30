@@ -123,7 +123,7 @@ func runBuild(ctx context.Context, logger *slog.Logger, args []string) error {
 	snapshots := fs.String("snapshots", env("ALLUVIUM_SNAPSHOTS", "./snapshots"), "snapshots directory")
 	source := fs.String("jetstream", env("ALLUVIUM_JETSTREAM", "http://127.0.0.1:8080"), "Jetstream v2 host to read events from")
 	through := fs.Uint64("through", 0, "last sequence number to include; by default every event witnessed before the build started")
-	deny := fs.String("deny", env("ALLUVIUM_DENY_COLLECTIONS", "app.bsky.*,chat.bsky.*"), "collections the source does not carry (exact or prefix.*), published so clients know")
+	deny := fs.String("deny", env("ALLUVIUM_DENY_COLLECTIONS", "app.bsky.*,chat.bsky.*"), "collections to leave out of the snapshot (exact or prefix.*), published so clients know")
 	sortMB := fs.Int("sort-memory-mb", 128, "events held in memory before they are spilled to disk, in MiB")
 	downloads := fs.Int("download-concurrency", 1, "parallel archive downloads; each holds a segment (about 270 MB) in memory")
 	idle := fs.Duration("idle-timeout", 5*time.Minute, "build from what was read when the source delivers nothing for this long")

@@ -12,6 +12,13 @@
   build.json                   report of the last build
 ```
 
+Collections matching the build's excludes (`ALLUVIUM_DENY_COLLECTIONS`)
+are left out: their events are ignored, and a collection newly excluded is
+dropped at the next build, with its entries in `accounts.zst`, exactly as a
+build from scratch would leave it. The opposite, carrying a collection that
+the current snapshot excludes, needs a build from scratch; a build refuses
+until the snapshots are removed.
+
 `zstd -dc data/<file>.zst` prints a collection; `manifest.json` maps NSIDs
 to file names, which are hashes because NSIDs differ by case and can exceed
 a file name. The previous snapshot is kept until the next build for requests

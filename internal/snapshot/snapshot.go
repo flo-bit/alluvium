@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -49,9 +50,10 @@ type Manifest struct {
 	// Jetstream instance from a little before it also converges.
 	TimeUS  int64     `json:"time_us"`
 	BuiltAt time.Time `json:"built_at"`
-	// Excludes lists the collections the source does not carry (exact
-	// names or "prefix.*"), so an absent collection is not mistaken for an
-	// empty one.
+	// Excludes lists the collections the snapshot does not carry (exact
+	// names or "prefix.*"), because the source does not archive them or
+	// the build leaves them out, so an absent collection is not mistaken
+	// for an empty one.
 	Excludes []string `json:"excludes"`
 	// Collections is sorted by NSID.
 	Collections []Collection `json:"collections"`
@@ -67,6 +69,21 @@ type Collection struct {
 	Bytes   int64  `json:"bytes"`
 	// Hidden counts the records in hidden/<File>.
 	Hidden uint64 `json:"hidden,omitempty"`
+}
+
+// Excluded reports whether nsid matches one of patterns: exact NSIDs or
+// "prefix.*", which matches every NSID that starts with "prefix.".
+func Excluded(patterns []string, nsid string) bool {
+	for _, p := range patterns {
+		if prefix, ok := strings.CutSuffix(p, "*"); ok && strings.HasSuffix(prefix, ".") {
+			if strings.HasPrefix(nsid, prefix) {
+				return true
+			}
+		} else if p == nsid {
+			return true
+		}
+	}
+	return false
 }
 
 // FileName is the file a collection is stored in. NSIDs differ by case and

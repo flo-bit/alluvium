@@ -21,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/flo-bit/alluvium/internal/snapshot"
 )
 
 type Config struct {
@@ -49,21 +51,8 @@ type Config struct {
 
 var nsidRe = regexp.MustCompile(`^[a-zA-Z]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?){2,}$`)
 
-func matches(patterns []string, nsid string) bool {
-	for _, p := range patterns {
-		if strings.HasSuffix(p, ".*") {
-			if strings.HasPrefix(nsid, strings.TrimSuffix(p, "*")) {
-				return true
-			}
-		} else if p == nsid {
-			return true
-		}
-	}
-	return false
-}
-
 func (c *Config) wanted(nsid string) bool {
-	return nsidRe.MatchString(nsid) && (!matches(c.Deny, nsid) || matches(c.Keep, nsid))
+	return nsidRe.MatchString(nsid) && (!snapshot.Excluded(c.Deny, nsid) || snapshot.Excluded(c.Keep, nsid))
 }
 
 func (c *Config) get(ctx context.Context, rawURL string) ([]byte, int, error) {

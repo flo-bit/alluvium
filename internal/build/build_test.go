@@ -608,3 +608,87 @@ func TestSkipsUnusableRecords(t *testing.T) {
 	}
 	equal(t, read(t, root), state{served: map[string]string{"at://did:plc:alice/x.post/1": "a"}, hidden: map[string]string{}})
 }
+
+// Excluded collections are left out of the snapshot. Excluding one later
+// drops it as a build from scratch would; including one again needs a
+// build from scratch.
+func TestExcludes(t *testing.T) {
+	events := randomEvents(20000)
+	excludes := []string{"x.medium", "y.*"}
+	var kept []jetstream.Event
+	for _, ev := range events {
+		if ev.Commit == nil || !snapshot.Excluded(excludes, ev.Commit.Collection) {
+			kept = append(kept, ev)
+		}
+	}
+	runWith := func(root string, through int, excludes []string) (*Report, error) {
+		return Run(context.Background(), Config{
+			Root: root, Source: source(events), Through: uint64(through), Excludes: excludes,
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Now:    func() time.Time { return time.Unix(1_800_000_000, 0) },
+		})
+	}
+
+	full := t.TempDir()
+	report, err := runWith(full, len(events), excludes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Excluded == 0 {
+		t.Error("no events counted as excluded")
+	}
+	equal(t, read(t, full), fold(kept))
+	snap, _ := snapshot.Current(full)
+	if !slices.Equal(snap.Manifest.Excludes, excludes) {
+		t.Errorf("manifest excludes %q", snap.Manifest.Excludes)
+	}
+	for _, c := range snap.Manifest.Collections {
+		if snapshot.Excluded(excludes, c.NSID) {
+			t.Errorf("%s is in the snapshot", c.NSID)
+		}
+	}
+	for _, line := range accounts(t, full) {
+		if strings.Contains(line, "x.medium") || strings.Contains(line, "y.tiny") {
+			t.Fatalf("accounts list an excluded collection: %s", line)
+		}
+	}
+	want := tree(t, full)
+
+	// Excluded from the start, and excluded only from a later build on.
+	for _, first := range [][]string{excludes, nil, {"y.*"}} {
+		root := t.TempDir()
+		if _, err := runWith(root, 9000, first); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runWith(root, len(events), excludes); err != nil {
+			t.Fatal(err)
+		}
+		sameTree(t, fmt.Sprintf("first build excluding %q", first), tree(t, root), want)
+	}
+
+	// Including an excluded collection again fails and keeps the snapshot.
+	root := t.TempDir()
+	if _, err := runWith(root, 9000, excludes); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runWith(root, len(events), []string{"y.*"}); err == nil || !strings.Contains(err.Error(), "x.medium") {
+		t.Fatalf("err = %v", err)
+	}
+	if id, _ := snapshot.CurrentID(root); id != "9000" {
+		t.Errorf("current is %s", id)
+	}
+}
+
+func TestWidened(t *testing.T) {
+	for _, tc := range []struct {
+		prev, next, want []string
+	}{
+		{[]string{"a.*", "b.c.d"}, []string{"b.c.d", "a.*", "e.f.g"}, nil},
+		{[]string{"a.b.*", "b.c.d"}, []string{"a.*", "b.*"}, nil},
+		{[]string{"a.*", "b.c.d"}, []string{"a.b.*"}, []string{"a.*", "b.c.d"}},
+	} {
+		if got := widened(tc.prev, tc.next); !slices.Equal(got, tc.want) {
+			t.Errorf("widened(%q, %q) = %q", tc.prev, tc.next, got)
+		}
+	}
+}

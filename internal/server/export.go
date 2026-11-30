@@ -122,6 +122,14 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Excluded collections export as empty, like any absent one; the
+	// header and /alluvium/head say they are not carried.
+	var excluded []string
+	for _, c := range collections {
+		if snapshot.Excluded(snap.Manifest.Excludes, c) {
+			excluded = append(excluded, c)
+		}
+	}
 
 	// Open everything first: the response is then one snapshot's records
 	// even if a build replaces and removes it meanwhile.
@@ -157,6 +165,9 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	h.Set("Alluvium-Snapshot", snap.ID)
 	h.Set("Cache-Control", "no-store")
 	h.Set("Vary", "Accept-Encoding")
+	if len(excluded) > 0 {
+		h.Set("Alluvium-Excluded", strings.Join(excluded, ","))
+	}
 
 	counted := &countingWriter{w: w}
 	var err error

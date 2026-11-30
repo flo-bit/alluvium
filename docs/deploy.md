@@ -31,7 +31,11 @@ Watch `/alluvium/health`. It measures the age of the snapshot's last event,
 so it fails when builds fail and also when Jetstream stops receiving events.
 
 The ingest filter is permanent for what it drops: widening it later means a
-new backfill.
+new backfill. `ALLUVIUM_DENY_COLLECTIONS` is not: it only leaves
+collections out of snapshots (and out of discovery), while Jetstream still
+archives them. Adding a pattern takes effect at the next build. Removing
+one needs a build from scratch, with room for a whole new snapshot: stop
+the timer, delete `/var/lib/alluvium/snapshots/*` and start a build.
 
 ## Sizing
 

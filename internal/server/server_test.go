@@ -256,6 +256,28 @@ func TestExport(t *testing.T) {
 	}
 }
 
+// A collection the snapshot excludes exports as empty, and the response
+// names it.
+func TestExportExcluded(t *testing.T) {
+	root := t.TempDir()
+	publish(t, root, append(fixture(), put("did:plc:000", "app.bsky.feed.post", "1")), time.Minute)
+	srv := newTestServer(t, &Server{Root: root})
+	snap, _ := snapshot.Current(root)
+	if _, found := snap.Collection("app.bsky.feed.post"); found {
+		t.Error("the snapshot holds an excluded collection")
+	}
+	lines, header := export(t, srv, "zstd", url.Values{"collection": {"app.bsky.feed.post", "x.app.like", "app.bsky.feed.like"}})
+	if uris, _ := records(t, lines); len(uris) != 1 {
+		t.Errorf("exported %q", uris)
+	}
+	if got := header.Get("Alluvium-Excluded"); got != "app.bsky.feed.like,app.bsky.feed.post" {
+		t.Errorf("Alluvium-Excluded: %q", got)
+	}
+	if _, header := export(t, srv, "zstd", url.Values{"collection": {"x.app.like"}}); header.Get("Alluvium-Excluded") != "" {
+		t.Error("Alluvium-Excluded on an export of nothing excluded")
+	}
+}
+
 func getJSON(t *testing.T, url string, wantStatus int) map[string]any {
 	t.Helper()
 	res, err := http.Get(url)

@@ -28,6 +28,8 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -79,8 +81,10 @@ type Config struct {
 	// Through is the last sequence number to include. Zero means every
 	// event witnessed before the build started.
 	Through uint64
-	// Excludes is recorded in the manifest: the collections the source
-	// does not carry.
+	// Excludes are the collections the snapshot leaves out (exact NSIDs
+	// or "prefix.*"): their events are ignored and a previous snapshot's
+	// records of them dropped. They are recorded in the manifest so
+	// clients can tell an excluded collection from an empty one.
 	Excludes []string
 	// SortMemory bounds the events held in memory before they are spilled
 	// to disk, in bytes. Zero means 128 MiB.
@@ -116,6 +120,8 @@ type Report struct {
 	// Repeats counts events at or before one already read, which the
 	// source delivers again after a reconnect. They are ignored.
 	Repeats uint64 `json:"repeats"`
+	// Excluded counts record events in excluded collections, ignored.
+	Excluded uint64 `json:"excluded,omitempty"`
 
 	Records uint64 `json:"records"`
 	Hidden  uint64 `json:"hidden"`
@@ -229,6 +235,14 @@ func (b *builder) run(ctx context.Context) error {
 	prev, err := snapshot.Current(b.cfg.Root)
 	switch {
 	case err == nil:
+		if widened := widened(prev.Manifest.Excludes, b.cfg.Excludes); len(widened) > 0 {
+			// The records of those collections are not in the current
+			// snapshot, and the events since its cursor do not bring them
+			// back. Only a build from scratch can; that needs the disk
+			// space of a whole new snapshot, so it is left to an operator.
+			return fmt.Errorf("build: the current snapshot excludes %q and this build would not; "+
+				"to include them, remove the snapshots and build from scratch", widened)
+		}
 		b.prev, b.report.Previous = prev, prev.ID
 	case errors.Is(err, snapshot.ErrVersion):
 		b.log.Warn("building from scratch", "reason", err.Error())
@@ -368,6 +382,10 @@ func (b *builder) add(ev *jetstream.Event) error {
 	switch {
 	case ev.Commit != nil:
 		c := ev.Commit
+		if snapshot.Excluded(b.cfg.Excludes, c.Collection) {
+			b.report.Excluded++
+			return nil
+		}
 		k := snapshot.Key{Collection: c.Collection, DID: ev.DID, Rkey: c.Rkey}
 		if !k.Valid() {
 			b.report.Skipped++
@@ -410,6 +428,19 @@ func (b *builder) add(ev *jetstream.Event) error {
 		return b.dids.Add(didKey(key[:0], ev.DID, ev.Seq), []byte{kind})
 	}
 	return nil
+}
+
+// widened returns the patterns of prev that next does not cover:
+// collections the previous snapshot left out and the next one would carry.
+func widened(prev, next []string) []string {
+	var out []string
+	for _, p := range prev {
+		// "a.b.*" is covered by "a.b.*" or "a.*", which match "a.b.".
+		if !slices.Contains(next, p) && !snapshot.Excluded(next, strings.TrimSuffix(p, "*")) {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func didKey(dst []byte, did string, seq uint64) []byte {

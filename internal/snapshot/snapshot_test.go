@@ -355,3 +355,15 @@ func TestPublish(t *testing.T) {
 		t.Errorf("other version: %v", err)
 	}
 }
+
+func TestExcluded(t *testing.T) {
+	patterns := []string{"app.bsky.*", "ban.jesse.singal"}
+	for nsid, want := range map[string]bool{
+		"app.bsky.feed.post": true, "app.bsky": false, "app.bskyx.post": false,
+		"ban.jesse.singal": true, "ban.jesse.singal.x": false, "ban.jesse": false, "x.y.z": false,
+	} {
+		if got := Excluded(patterns, nsid); got != want {
+			t.Errorf("Excluded(%q) = %v", nsid, got)
+		}
+	}
+}

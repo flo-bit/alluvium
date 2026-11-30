@@ -113,6 +113,11 @@ func (b *builder) reduceAccounts() error {
 		default:
 			a = prev.head
 		}
+		// Collections excluded since the previous snapshot are forgotten,
+		// as a build from scratch would never have listed them.
+		a.Collections = slices.DeleteFunc(slices.Clone(a.Collections), func(c string) bool {
+			return snapshot.Excluded(b.cfg.Excludes, c)
+		})
 		wasHidden := a.Hidden
 		var purge uint64
 		hasRecords := len(a.Collections) > 0
