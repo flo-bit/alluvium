@@ -571,7 +571,8 @@ func TestDecodedExportCap(t *testing.T) {
 			t.Errorf("%s beyond the cap: %d, Retry-After %q", enc, res.StatusCode, retry)
 		}
 	}
-	start := time.Now()
+	// Exempt requests do not queue: with QueueWait short, any that waited
+	// would have been refused, which the counts below would show.
 	for _, tc := range []struct{ method, enc, query string }{
 		{"GET", "zstd", "collection=x.app.post"},
 		{"HEAD", "gzip", "collection=x.app.post"},
@@ -584,9 +585,6 @@ func TestDecodedExportCap(t *testing.T) {
 	}
 	if code := drain(request(t, srv, "GET", "gzip", "collection=x.app.post&collection=app.bsky.feed.post")); code != 400 {
 		t.Errorf("excluded: %d", code)
-	}
-	if time.Since(start) > 250*time.Millisecond {
-		t.Errorf("exempt requests waited %v", time.Since(start))
 	}
 	if body := getJSON(t, srv.URL+"/alluvium/status", 200); fmt.Sprint(body["decoded_exports"]) != "map[refused:2 streaming:1 waiting:0]" {
 		t.Errorf("status: %v", body["decoded_exports"])
