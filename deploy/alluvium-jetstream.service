@@ -11,7 +11,6 @@ ExecStart=/opt/alluvium/bin/jetstream serve
 Restart=always
 RestartSec=5
 TimeoutStopSec=60
-MemoryHigh=2300M
 MemoryMax=2600M
 LimitNOFILE=65536
 NoNewPrivileges=true
