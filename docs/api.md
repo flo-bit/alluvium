@@ -50,8 +50,8 @@ or taken down at their PDS are left out.
 
 `GET /collections` and `/alluvium/head` report `excludes`, the collections
 this host does not carry, so an absent collection is not mistaken for an
-empty one. An export of an excluded collection has no records of it and
-names it in the `Alluvium-Excluded` header.
+empty one. An export that asks for an excluded collection is answered with
+400 `CollectionExcluded`.
 
 A `collection` that is not an NSID is answered with 400. One that is an
 NSID but holds no records gives an export of no records.

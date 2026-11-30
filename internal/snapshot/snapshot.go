@@ -22,6 +22,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -71,11 +72,37 @@ type Collection struct {
 	Hidden uint64 `json:"hidden,omitempty"`
 }
 
+var excludeRe = regexp.MustCompile(`^[a-zA-Z0-9-]+((\.[a-zA-Z0-9-]+)+|(\.[a-zA-Z0-9-]+)*\.\*)$`)
+
+// ValidExclude reports whether p is an exclude pattern: a name of two or
+// more dot-separated segments, or a prefix of one or more followed by ".*".
+func ValidExclude(p string) bool { return excludeRe.MatchString(p) }
+
+// excludePrefix returns the prefix, ending in ".", of a "prefix.*" pattern.
+func excludePrefix(p string) (string, bool) {
+	prefix, ok := strings.CutSuffix(p, "*")
+	return prefix, ok && strings.HasSuffix(prefix, ".")
+}
+
+// Covers reports whether patterns exclude everything p does.
+func Covers(patterns []string, p string) bool {
+	prefix, ok := excludePrefix(p)
+	if !ok {
+		return Excluded(patterns, p)
+	}
+	for _, q := range patterns {
+		if qPrefix, ok := excludePrefix(q); ok && strings.HasPrefix(prefix, qPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // Excluded reports whether nsid matches one of patterns: exact NSIDs or
 // "prefix.*", which matches every NSID that starts with "prefix.".
 func Excluded(patterns []string, nsid string) bool {
 	for _, p := range patterns {
-		if prefix, ok := strings.CutSuffix(p, "*"); ok && strings.HasSuffix(prefix, ".") {
+		if prefix, ok := excludePrefix(p); ok {
 			if strings.HasPrefix(nsid, prefix) {
 				return true
 			}

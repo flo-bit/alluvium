@@ -624,8 +624,9 @@ func TestExcludes(t *testing.T) {
 	runWith := func(root string, through int, excludes []string) (*Report, error) {
 		return Run(context.Background(), Config{
 			Root: root, Source: source(events), Through: uint64(through), Excludes: excludes,
-			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-			Now:    func() time.Time { return time.Unix(1_800_000_000, 0) },
+			Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Now:        func() time.Time { return time.Unix(1_800_000_000, 0) },
+			SortMemory: 1 << 20,
 		})
 	}
 
@@ -655,7 +656,7 @@ func TestExcludes(t *testing.T) {
 	want := tree(t, full)
 
 	// Excluded from the start, and excluded only from a later build on.
-	for _, first := range [][]string{excludes, nil, {"y.*"}} {
+	for _, first := range [][]string{excludes, nil, {"y.*"}, {"x.medium"}} {
 		root := t.TempDir()
 		if _, err := runWith(root, 9000, first); err != nil {
 			t.Fatal(err)
@@ -686,9 +687,87 @@ func TestWidened(t *testing.T) {
 		{[]string{"a.*", "b.c.d"}, []string{"b.c.d", "a.*", "e.f.g"}, nil},
 		{[]string{"a.b.*", "b.c.d"}, []string{"a.*", "b.*"}, nil},
 		{[]string{"a.*", "b.c.d"}, []string{"a.b.*"}, []string{"a.*", "b.c.d"}},
+		{[]string{"a.b.*"}, []string{"a.b."}, []string{"a.b.*"}},
+		{[]string{"a.b.*"}, []string{"a.b"}, []string{"a.b.*"}},
+		{[]string{"a.*"}, []string{"a.b"}, []string{"a.*"}},
+		{[]string{"a.b"}, []string{"a.b.*"}, []string{"a.b"}},
+		{[]string{"a.b.c"}, []string{"a.b.*"}, nil},
+		{[]string{"a.b.c"}, nil, []string{"a.b.c"}},
+		{[]string{"a.B.c"}, []string{"a.b.c"}, []string{"a.B.c"}},
 	} {
 		if got := widened(tc.prev, tc.next); !slices.Equal(got, tc.want) {
-			t.Errorf("widened(%q, %q) = %q", tc.prev, tc.next, got)
+			t.Errorf("widened(%q, %q) = %q, want %q", tc.prev, tc.next, got, tc.want)
+		}
+	}
+}
+
+// Exclusion at the edges: accounts whose only records are excluded,
+// hidden ones among them, a collection that only has hidden records,
+// a build that only brings excluded events, and names that differ by case.
+func TestExcludesAccounts(t *testing.T) {
+	events := number([]jetstream.Event{
+		put(alice, "x.spam", "1", "a"), // alice only has excluded records
+		put(bob, "x.spam", "1", "b"), put(bob, "x.post", "1", "b"),
+		put(carol, "x.spam", "1", "c"), status(carol, false, "deactivated"), // hidden, only excluded records
+		put("did:plc:dave", "x.hid", "1", "d"), status("did:plc:dave", false, "takendown"), // x.hid: hidden only
+		put(alice, "x.Spam", "1", "e"), // another collection
+		put(alice, "x.spam", "2", "f"), // after the exclude: only excluded events
+		put(carol, "x.post", "1", "g"), // carol is still hidden
+	})
+	runWith := func(root string, through int, excludes []string) *Report {
+		t.Helper()
+		report, err := Run(context.Background(), Config{
+			Root: root, Source: source(events), Through: uint64(through), Excludes: excludes,
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), SortMemory: 1 << 20,
+			Now: func() time.Time { return time.Unix(1_800_000_000, 0) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return report
+	}
+	excludes := []string{"x.spam", "x.hid"}
+	root := t.TempDir()
+	runWith(root, 8, nil)
+	if got := accounts(t, root); !slices.Equal(got, []string{
+		"did:plc:alice x.Spam,x.spam", "did:plc:bob x.post,x.spam", "did:plc:carol hidden x.spam", "did:plc:dave hidden x.hid",
+	}) {
+		t.Fatalf("before: %q", got)
+	}
+	report := runWith(root, 9, excludes)
+	if report.Excluded != 1 || report.Snapshot != "9" {
+		t.Errorf("report %+v", report)
+	}
+	want := []string{"did:plc:alice x.Spam", "did:plc:bob x.post", "did:plc:carol hidden", "did:plc:dave hidden"}
+	if got := accounts(t, root); !slices.Equal(got, want) {
+		t.Errorf("after: %q, want %q", got, want)
+	}
+	runWith(root, 10, excludes)
+	equal(t, read(t, root), state{
+		served: map[string]string{"at://did:plc:alice/x.Spam/1": "e", "at://did:plc:bob/x.post/1": "b"},
+		hidden: map[string]string{"at://did:plc:carol/x.post/1": "g"},
+	})
+	snap, _ := snapshot.Current(root)
+	var nsids []string
+	for _, c := range snap.Manifest.Collections {
+		nsids = append(nsids, c.NSID)
+	}
+	if !slices.Equal(nsids, []string{"x.Spam", "x.post"}) {
+		t.Errorf("collections %q", nsids)
+	}
+	full := t.TempDir()
+	runWith(full, 10, excludes)
+	sameTree(t, "against a build from scratch", tree(t, root), tree(t, full))
+}
+
+func TestInvalidExcludes(t *testing.T) {
+	for _, bad := range []string{"", " x.post", "ban.jesse*", "dev.sensorthings.", "*", ".*", "x", "x.*.y", "x..y"} {
+		_, err := Run(context.Background(), Config{
+			Root: t.TempDir(), Source: source(nil), Excludes: []string{bad},
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err == nil || !strings.Contains(err.Error(), "exclude") {
+			t.Errorf("exclude %q: err = %v", bad, err)
 		}
 	}
 }

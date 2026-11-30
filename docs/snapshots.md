@@ -17,14 +17,15 @@ are left out: their events are ignored, and a collection newly excluded is
 dropped at the next build, with its entries in `accounts.zst`, exactly as a
 build from scratch would leave it. The opposite, carrying a collection that
 the current snapshot excludes, needs a build from scratch; a build refuses
-until the snapshots are removed.
+until the snapshots are removed (see [Deploy](deploy.md)). Malformed
+patterns are refused too.
 
 `zstd -dc data/<file>.zst` prints a collection; `manifest.json` maps NSIDs
 to file names, which are hashes because NSIDs differ by case and can exceed
 a file name. The previous snapshot is kept until the next build for requests
 still reading it.
 
-**A snapshot is a pure function of the events it covers.** A build from
+**A snapshot is a pure function of the events it covers and its excludes.** A build from
 scratch and any chain of incremental builds write byte-identical files
 (`manifest.json` differs in `built_at`). A change of format is therefore
 handled by building from scratch, never by migration; `alluvium build` does

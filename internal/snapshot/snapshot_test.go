@@ -359,11 +359,23 @@ func TestPublish(t *testing.T) {
 func TestExcluded(t *testing.T) {
 	patterns := []string{"app.bsky.*", "ban.jesse.singal"}
 	for nsid, want := range map[string]bool{
-		"app.bsky.feed.post": true, "app.bsky": false, "app.bskyx.post": false,
-		"ban.jesse.singal": true, "ban.jesse.singal.x": false, "ban.jesse": false, "x.y.z": false,
+		"app.bsky.feed.post": true, "app.bsky": false, "app.bskyx.post": false, "App.bsky.feed.post": false,
+		"ban.jesse.singal": true, "ban.jesse.singal.x": false, "ban.jesse": false, "Ban.jesse.singal": false,
+		"x.y.z": false, "": false,
 	} {
 		if got := Excluded(patterns, nsid); got != want {
 			t.Errorf("Excluded(%q) = %v", nsid, got)
+		}
+	}
+	// Malformed patterns match nothing; builds refuse them.
+	for _, p := range []string{"", "*", ".*", "app.bsky*", "app.bsky."} {
+		if Excluded([]string{p}, "app.bsky.feed.post") || ValidExclude(p) {
+			t.Errorf("pattern %q", p)
+		}
+	}
+	for _, p := range []string{"app.bsky.*", "x.post", "ban.jesse.singal", "dev.sensor-things.*", "y.*"} {
+		if !ValidExclude(p) {
+			t.Errorf("ValidExclude(%q) = false", p)
 		}
 	}
 }

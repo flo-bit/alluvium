@@ -31,11 +31,28 @@ Watch `/alluvium/health`. It measures the age of the snapshot's last event,
 so it fails when builds fail and also when Jetstream stops receiving events.
 
 The ingest filter is permanent for what it drops: widening it later means a
-new backfill. `ALLUVIUM_DENY_COLLECTIONS` is not: it only leaves
-collections out of snapshots (and out of discovery), while Jetstream still
-archives them. Adding a pattern takes effect at the next build. Removing
-one needs a build from scratch, with room for a whole new snapshot: stop
-the timer, delete `/var/lib/alluvium/snapshots/*` and start a build.
+new backfill.
+
+`ALLUVIUM_DENY_COLLECTIONS` leaves collections out of snapshots and out of
+discovery. Adding a pattern takes effect at the next build; the snapshot
+before it, which still holds the collection, is removed by the build after.
+Removing a pattern, so the collection is served again, needs a build from
+scratch (an hourly build refuses until then):
+
+```sh
+systemctl stop alluvium-build.timer
+systemctl stop alluvium-build          # if one is running
+rm -rf /var/lib/alluvium/snapshots/*
+systemctl start --no-block alluvium-build
+# exports answer 503 until it publishes; then
+systemctl start alluvium-build.timer
+```
+
+That build needs about twice the new snapshot in free space (sorted runs
+plus output), plus the memory noted under Sizing. Jetstream keeps
+archiving a denied collection from the firehose and from repos it already
+backfills, but discovery no longer finds repos that hold only that
+collection, so those need a discovery run and their backfill first.
 
 ## Sizing
 

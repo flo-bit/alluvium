@@ -29,7 +29,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"syscall"
 	"time"
 
@@ -193,6 +192,11 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	if cfg.IdleTimeout <= 0 {
 		cfg.IdleTimeout = 5 * time.Minute
 	}
+	for _, p := range cfg.Excludes {
+		if !snapshot.ValidExclude(p) {
+			return nil, fmt.Errorf("build: exclude %q is neither a collection name nor \"prefix.*\"", p)
+		}
+	}
 	if err := os.MkdirAll(cfg.Root, 0o755); err != nil {
 		return nil, err
 	}
@@ -226,12 +230,6 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 }
 
 func (b *builder) run(ctx context.Context) error {
-	// Leftovers of a build that was killed, and the snapshot before the
-	// current one: the disk has to hold the current snapshot and the new
-	// one together, and should not hold a third.
-	if err := errors.Join(os.RemoveAll(b.scratch), snapshot.Prune(b.cfg.Root)); err != nil {
-		return err
-	}
 	prev, err := snapshot.Current(b.cfg.Root)
 	switch {
 	case err == nil:
@@ -249,6 +247,12 @@ func (b *builder) run(ctx context.Context) error {
 	case !errors.Is(err, snapshot.ErrNone):
 		return err
 	}
+	// Leftovers of a build that was killed, and the snapshot before the
+	// current one: the disk has to hold the current snapshot and the new
+	// one together, and should not hold a third.
+	if err := errors.Join(os.RemoveAll(b.scratch), snapshot.Prune(b.cfg.Root)); err != nil {
+		return err
+	}
 	b.out = filepath.Join(b.scratch, "snapshot")
 	for _, dir := range []string{"data", "hidden"} {
 		if err := os.MkdirAll(filepath.Join(b.out, dir), 0o755); err != nil {
@@ -264,6 +268,10 @@ func (b *builder) run(ctx context.Context) error {
 	}
 	if b.report.Events == 0 {
 		b.log.Info("no new events; keeping the current snapshot")
+		if b.prev != nil && !slices.Equal(b.prev.Manifest.Excludes, b.cfg.Excludes) {
+			b.log.Warn("the new excludes take effect with the next build that has events",
+				"current", b.prev.Manifest.Excludes, "next", b.cfg.Excludes)
+		}
 		return nil
 	}
 	if err := b.reduceAccounts(); err != nil {
@@ -435,8 +443,7 @@ func (b *builder) add(ev *jetstream.Event) error {
 func widened(prev, next []string) []string {
 	var out []string
 	for _, p := range prev {
-		// "a.b.*" is covered by "a.b.*" or "a.*", which match "a.b.".
-		if !slices.Contains(next, p) && !snapshot.Excluded(next, strings.TrimSuffix(p, "*")) {
+		if !snapshot.Covers(next, p) {
 			out = append(out, p)
 		}
 	}

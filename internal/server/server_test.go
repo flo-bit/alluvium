@@ -256,25 +256,46 @@ func TestExport(t *testing.T) {
 	}
 }
 
-// A collection the snapshot excludes exports as empty, and the response
-// names it.
+// A collection the snapshot excludes is refused, not exported empty.
 func TestExportExcluded(t *testing.T) {
 	root := t.TempDir()
-	publish(t, root, append(fixture(), put("did:plc:000", "app.bsky.feed.post", "1")), time.Minute)
+	events := append(fixture(), put("did:plc:000", "app.bsky.feed.post", "1"), put("did:plc:000", "x.app.spam", "1"))
+	for i := range events {
+		events[i].Seq = uint64(i + 1)
+		events[i].TimeUS = time.Now().Add(-time.Minute).UnixMicro() + int64(i)
+	}
+	source := func(ctx context.Context, after uint64) iter.Seq2[[]jetstream.Event, error] {
+		return func(yield func([]jetstream.Event, error) bool) { yield(events[min(int(after), len(events)):], nil) }
+	}
+	if _, err := build.Run(context.Background(), build.Config{
+		Root: root, Source: source, Through: uint64(len(events)), Excludes: []string{"app.bsky.*", "x.app.spam"}, Logger: quiet,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	srv := newTestServer(t, &Server{Root: root})
 	snap, _ := snapshot.Current(root)
-	if _, found := snap.Collection("app.bsky.feed.post"); found {
-		t.Error("the snapshot holds an excluded collection")
+	for _, nsid := range []string{"app.bsky.feed.post", "x.app.spam"} {
+		if _, found := snap.Collection(nsid); found {
+			t.Errorf("the snapshot holds %s", nsid)
+		}
 	}
-	lines, header := export(t, srv, "zstd", url.Values{"collection": {"app.bsky.feed.post", "x.app.like", "app.bsky.feed.like"}})
-	if uris, _ := records(t, lines); len(uris) != 1 {
-		t.Errorf("exported %q", uris)
+	for _, q := range []string{
+		"collection=app.bsky.feed.post", "collection=x.app.spam",
+		"collection=x.app.post&collection=app.bsky.feed.like",
+		"collection=x.app.post&after=at://did:plc:000/x.app.post/r01&collection=x.app.spam",
+	} {
+		res, err := http.Get(srv.URL + "/export?" + q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(res.Body)
+		_ = res.Body.Close()
+		if res.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "CollectionExcluded") {
+			t.Errorf("export?%s: %d %s", q, res.StatusCode, body)
+		}
 	}
-	if got := header.Get("Alluvium-Excluded"); got != "app.bsky.feed.like,app.bsky.feed.post" {
-		t.Errorf("Alluvium-Excluded: %q", got)
-	}
-	if _, header := export(t, srv, "zstd", url.Values{"collection": {"x.app.like"}}); header.Get("Alluvium-Excluded") != "" {
-		t.Error("Alluvium-Excluded on an export of nothing excluded")
+	if lines, _ := export(t, srv, "zstd", url.Values{"collection": {"x.app.like", "x.app.spamx"}}); len(lines) != 2 { // one record and the end line
+		t.Errorf("export of collections not excluded: %d lines", len(lines))
 	}
 }
 

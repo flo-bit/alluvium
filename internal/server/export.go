@@ -122,12 +122,13 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// Excluded collections export as empty, like any absent one; the
-	// header and /alluvium/head say they are not carried.
-	var excluded []string
+	// An excluded collection is refused rather than exported empty: a
+	// client must not take it for a collection without records.
 	for _, c := range collections {
 		if snapshot.Excluded(snap.Manifest.Excludes, c) {
-			excluded = append(excluded, c)
+			writeError(w, http.StatusBadRequest, "CollectionExcluded",
+				fmt.Sprintf("%s is not carried by this host; see excludes in /alluvium/head", c))
+			return
 		}
 	}
 
@@ -165,9 +166,6 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	h.Set("Alluvium-Snapshot", snap.ID)
 	h.Set("Cache-Control", "no-store")
 	h.Set("Vary", "Accept-Encoding")
-	if len(excluded) > 0 {
-		h.Set("Alluvium-Excluded", strings.Join(excluded, ","))
-	}
 
 	counted := &countingWriter{w: w}
 	var err error
