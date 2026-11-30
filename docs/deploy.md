@@ -34,7 +34,10 @@ The ingest filter is permanent for what it drops: widening it later means a
 new backfill.
 
 `ALLUVIUM_DENY_COLLECTIONS` leaves collections out of snapshots and out of
-discovery. Adding a pattern takes effect at the next build; the snapshot
+discovery. The public instance excludes, besides the Bluesky collections,
+`ban.jesse.singal` (random-byte spam), `dev.sensorthings.observationBatch`
+(a sensor-reading firehose) and `com.mapdok.location` (one account's bulk
+import), to fit its disk. Adding a pattern takes effect at the next build; the snapshot
 before it, which still holds the collection, is removed by the build after.
 Removing a pattern, so the collection is served again, needs a build from
 scratch (an hourly build refuses until then):
