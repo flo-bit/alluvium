@@ -4,6 +4,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
@@ -473,6 +474,8 @@ func TestHeadAndCollections(t *testing.T) {
 }
 
 func TestHealth(t *testing.T) {
+	defer func(f func(string) (uint64, error)) { freeSpace = f }(freeSpace)
+	freeSpace = func(string) (uint64, error) { return 1 << 40, nil }
 	root := t.TempDir()
 	srv := newTestServer(t, &Server{Root: root, MaxAge: time.Hour})
 	publish(t, root, fixture(), 30*time.Minute)
@@ -483,6 +486,67 @@ func TestHealth(t *testing.T) {
 	publish(t, root, append(fixture(), put("did:plc:new", "x.app.like", "1")), 2*time.Hour)
 	if body := getJSON(t, srv.URL+"/alluvium/health", http.StatusServiceUnavailable); body["ok"] != false {
 		t.Errorf("stale: %v", body)
+	}
+}
+
+// Health fails when the disk is running out, however fresh the snapshot.
+func TestHealthDisk(t *testing.T) {
+	root := t.TempDir()
+	srv := newTestServer(t, &Server{Root: root, MinFree: 1 << 30})
+	publish(t, root, fixture(), time.Minute)
+	defer func(f func(string) (uint64, error)) { freeSpace = f }(freeSpace)
+	for free, want := range map[uint64]int{2 << 30: 200, 1 << 30: 200, 1<<30 - 1: 503} {
+		freeSpace = func(string) (uint64, error) { return free, nil }
+		if body := getJSON(t, srv.URL+"/alluvium/health", want); body["free_bytes"].(float64) != float64(free) || body["ok"] != (want == 200) {
+			t.Errorf("free %d: %v", free, body)
+		}
+	}
+	freeSpace = func(string) (uint64, error) { return 0, errors.New("statfs failed") }
+	getJSON(t, srv.URL+"/alluvium/health", 503)
+}
+
+// Exports decoded on the fly are capped; beyond the cap a request waits,
+// then gets 503 with Retry-After. zstd exports are not counted.
+func TestDecodedExportCap(t *testing.T) {
+	root := t.TempDir()
+	var events []jetstream.Event
+	for i := range 100_000 {
+		events = append(events, put(fmt.Sprintf("did:plc:%06d", i), "x.app.post", "1"))
+	}
+	publish(t, root, events, time.Minute)
+	srv := newTestServer(t, &Server{Root: root, MaxDecoded: 1, QueueWait: 300 * time.Millisecond})
+
+	// A gzip export whose client does not read holds the one slot.
+	req, _ := http.NewRequest("GET", srv.URL+"/export?collection=x.app.post", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	held, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := func(encoding string) (int, string) {
+		req, _ := http.NewRequest("GET", srv.URL+"/export?collection=x.app.like", nil)
+		req.Header.Set("Accept-Encoding", encoding)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, res.Body)
+		_ = res.Body.Close()
+		return res.StatusCode, res.Header.Get("Retry-After")
+	}
+	for _, enc := range []string{"gzip", "identity"} {
+		if code, retry := status(enc); code != 503 || retry == "" {
+			t.Errorf("%s beyond the cap: %d, Retry-After %q", enc, code, retry)
+		}
+	}
+	if code, _ := status("zstd"); code != 200 {
+		t.Errorf("zstd beyond the cap: %d", code)
+	}
+	// Once the first finishes, the slot is free again.
+	_, _ = io.Copy(io.Discard, held.Body)
+	_ = held.Body.Close()
+	if code, _ := status("gzip"); code != 200 {
+		t.Errorf("gzip after the slot freed: %d", code)
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/flo-bit/alluvium/internal/build"
@@ -33,6 +34,18 @@ type Server struct {
 	// WriteTimeout ends an export whose client accepts nothing for this
 	// long. Zero means two minutes.
 	WriteTimeout time.Duration
+	// MinFree is the free space on the snapshots' disk below which
+	// /alluvium/health fails. Zero means 3 GiB.
+	MinFree uint64
+	// MaxDecoded caps exports decoded on the fly (gzip or uncompressed),
+	// each of which keeps a core busy; zstd exports send stored bytes and
+	// are not counted. A request waits up to QueueWait for a slot, then is
+	// answered 503. Zero means 2 and 20 seconds; a negative MaxDecoded
+	// means no cap.
+	MaxDecoded int
+	QueueWait  time.Duration
+
+	decoded chan struct{}
 
 	started time.Time
 
@@ -59,6 +72,18 @@ func (s *Server) Handler() http.Handler {
 	}
 	if s.WriteTimeout <= 0 {
 		s.WriteTimeout = 2 * time.Minute
+	}
+	if s.MinFree == 0 {
+		s.MinFree = 3 << 30
+	}
+	if s.MaxDecoded == 0 {
+		s.MaxDecoded = 2
+	}
+	if s.MaxDecoded > 0 {
+		s.decoded = make(chan struct{}, s.MaxDecoded)
+	}
+	if s.QueueWait <= 0 {
+		s.QueueWait = 20 * time.Second
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /export", s.handleExport)
@@ -207,20 +232,41 @@ func (s *Server) handleCollections(w http.ResponseWriter, _ *http.Request) {
 }
 
 // handleHealth is 200 while the snapshot's last event is younger than
-// MaxAge. Age is measured from when the source witnessed that event, not
-// from when the build ran, so it grows when builds fail and also when the
-// source stops receiving events.
+// MaxAge and the disk has MinFree left. Age is measured from when the
+// source witnessed that event, not from when the build ran, so it grows
+// when builds fail and also when the source stops receiving events. The
+// disk is shared with the Jetstream archive, which grows every day.
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	snap, ok := s.serving(w)
 	if !ok {
 		return
 	}
 	age := time.Since(time.UnixMicro(snap.Manifest.TimeUS))
+	body := map[string]any{"age_seconds": age.Seconds(), "snapshot": snap.ID}
+	healthy := age <= s.MaxAge
+	if free, err := freeSpace(s.Root); err != nil {
+		s.Logger.Warn("free space unknown", "err", err)
+		healthy = false
+	} else {
+		body["free_bytes"] = free
+		healthy = healthy && free >= s.MinFree
+	}
 	status := http.StatusOK
-	if age > s.MaxAge {
+	if !healthy {
 		status = http.StatusServiceUnavailable
 	}
-	writeJSON(w, status, map[string]any{"ok": status == http.StatusOK, "age_seconds": age.Seconds(), "snapshot": snap.ID})
+	body["ok"] = healthy
+	writeJSON(w, status, body)
+}
+
+// freeSpace is the space available to unprivileged users on dir's
+// filesystem. Tests replace it.
+var freeSpace = func(dir string) (uint64, error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		return 0, err
+	}
+	return st.Bavail * uint64(st.Bsize), nil
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {

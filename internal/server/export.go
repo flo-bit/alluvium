@@ -135,6 +135,23 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	accept := r.Header.Get("Accept-Encoding")
+	if !strings.Contains(accept, "zstd") && s.decoded != nil {
+		timer := time.NewTimer(s.QueueWait)
+		select {
+		case s.decoded <- struct{}{}:
+			timer.Stop()
+			defer func() { <-s.decoded }()
+		case <-timer.C:
+			w.Header().Set("Retry-After", "30")
+			writeError(w, http.StatusServiceUnavailable, "Busy",
+				"too many gzip and uncompressed exports at once; retry, or ask for zstd")
+			return
+		case <-r.Context().Done():
+			timer.Stop()
+			return
+		}
+	}
 	// An excluded collection is refused rather than exported empty: a
 	// client must not take it for a collection without records.
 	for _, c := range collections {
@@ -188,7 +205,7 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	h.Set("Vary", "Accept-Encoding")
 
 	counted := &countingWriter{w: w, rc: http.NewResponseController(w), timeout: s.WriteTimeout}
-	switch accept := r.Header.Get("Accept-Encoding"); {
+	switch {
 	case strings.Contains(accept, "zstd"):
 		h.Set("Content-Encoding", "zstd")
 		err = sendFrames(counted, parts, end)

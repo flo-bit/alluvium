@@ -14,4 +14,5 @@
   record read from the archive decodes, so a build from scratch includes it.
 - A build reads through the Jetstream client, which holds a whole archive
   segment (about 270 MB) in memory while replaying sealed history.
-- There are no per-caller rate limits or concurrency caps yet.
+- There are no per-caller rate limits. Only exports decoded on the fly
+  (gzip or uncompressed) are capped, at two at once.
