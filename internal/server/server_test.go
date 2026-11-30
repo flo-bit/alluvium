@@ -63,6 +63,11 @@ func fixture() []jetstream.Event {
 // the given age.
 func publish(t *testing.T, root string, events []jetstream.Event, age time.Duration) {
 	t.Helper()
+	publishFormat(t, root, events, age, 0)
+}
+
+func publishFormat(t *testing.T, root string, events []jetstream.Event, age time.Duration, format int) {
+	t.Helper()
 	last := time.Now().Add(-age).UnixMicro()
 	for i := range events {
 		events[i].Seq = uint64(i + 1)
@@ -74,7 +79,7 @@ func publish(t *testing.T, root string, events []jetstream.Event, age time.Durat
 		}
 	}
 	if _, err := build.Run(context.Background(), build.Config{
-		Root: root, Source: source, Through: uint64(len(events)), Excludes: []string{"app.bsky.*"}, Logger: quiet,
+		Root: root, Source: source, Through: uint64(len(events)), Excludes: []string{"app.bsky.*"}, Logger: quiet, Format: format,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -170,9 +175,15 @@ func records(t *testing.T, lines []string) ([]string, endLine) {
 }
 
 func TestExport(t *testing.T) {
+	for _, format := range []int{1, 2} {
+		t.Run(fmt.Sprint("format ", format), func(t *testing.T) { testExport(t, format) })
+	}
+}
+
+func testExport(t *testing.T, format int) {
 	root := t.TempDir()
 	events := fixture()
-	publish(t, root, events, time.Minute)
+	publishFormat(t, root, events, time.Minute, format)
 	srv := newTestServer(t, &Server{Root: root})
 
 	all := url.Values{"collection": {"x.app.profile", "x.app.post", "x.app.like", "x.app.absent"}}
@@ -296,6 +307,50 @@ func TestExportExcluded(t *testing.T) {
 	}
 	if lines, _ := export(t, srv, "zstd", url.Values{"collection": {"x.app.like", "x.app.spamx"}}); len(lines) != 2 { // one record and the end line
 		t.Errorf("export of collections not excluded: %d lines", len(lines))
+	}
+}
+
+// An export that began before a build replaced its snapshot finishes from
+// it: the build leaves a snapshot an export holds for the next one to
+// remove.
+func TestExportOutlivesItsSnapshot(t *testing.T) {
+	root := t.TempDir()
+	// Large enough that the response does not fit in socket buffers, so
+	// the handler is still streaming while the builds run.
+	var events []jetstream.Event
+	for i := range 100_000 {
+		events = append(events, put(fmt.Sprintf("did:plc:%06d", i), "x.app.post", "1"))
+	}
+	publish(t, root, events, time.Minute)
+	srv := newTestServer(t, &Server{Root: root})
+	want, _ := export(t, srv, "zstd", url.Values{"collection": {"x.app.post"}})
+
+	req, _ := http.NewRequest("GET", srv.URL+"/export?collection=x.app.post", nil)
+	req.Header.Set("Accept-Encoding", "identity")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	first := make([]byte, 100)
+	if _, err := io.ReadFull(res.Body, first); err != nil {
+		t.Fatal(err)
+	}
+	// Two builds: the first keeps the held snapshot as the previous one,
+	// the second would remove it.
+	for i := range 2 {
+		events = append(events, put(fmt.Sprintf("did:plc:new%d", i), "x.app.like", "1"))
+		publish(t, root, slices.Clone(events), time.Minute)
+	}
+	if _, err := os.Stat(filepath.Join(root, fmt.Sprint(len(events)-2))); err != nil {
+		t.Fatalf("the held snapshot was removed: %v", err)
+	}
+	rest, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Split(strings.TrimSuffix(string(first)+string(rest), "\n"), "\n"); !slices.Equal(got, want) {
+		t.Fatalf("got %d lines, want %d", len(got), len(want))
 	}
 }
 

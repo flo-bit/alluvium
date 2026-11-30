@@ -85,6 +85,11 @@ type Config struct {
 	// records of them dropped. They are recorded in the manifest so
 	// clients can tell an excluded collection from an empty one.
 	Excludes []string
+	// Format is the snapshot format version to write; zero means
+	// snapshot.Version. Format 2 needs room for a whole snapshot when the
+	// current one is in format 1; without it the build writes format 1
+	// once more and says so.
+	Format int
 	// SortMemory bounds the events held in memory before they are spilled
 	// to disk, in bytes. Zero means 128 MiB.
 	SortMemory int
@@ -119,6 +124,8 @@ type Report struct {
 	// Repeats counts events at or before one already read, which the
 	// source delivers again after a reconnect. They are ignored.
 	Repeats uint64 `json:"repeats"`
+	// Format is the format version of the snapshot written.
+	Format int `json:"format,omitempty"`
 	// Excluded counts record events in excluded collections, ignored.
 	Excluded uint64 `json:"excluded,omitempty"`
 
@@ -130,6 +137,8 @@ type Report struct {
 	CollectionsLinked  int `json:"collections_linked"`
 	// Of the rebuilt collections' frames, FramesEncoded were compressed
 	// and FramesCopied taken from the previous snapshot as they were.
+	// BytesWritten were written to disk and BytesLinked hard-linked: in
+	// format 2, copied frames are linked.
 	FramesEncoded int   `json:"frames_encoded"`
 	FramesCopied  int   `json:"frames_copied"`
 	BytesWritten  int64 `json:"bytes_written"`
@@ -166,6 +175,8 @@ type builder struct {
 	prev    *snapshot.Snapshot // nil for a build from scratch
 	scratch string
 	out     string // the snapshot being written
+	format  int    // of the snapshot being written
+	split   bool   // format 2: a file per frame
 
 	records  *extsort.Sorter // (key, seq) -> op, line
 	dids     *extsort.Sorter // (did, seq) -> kind
@@ -191,6 +202,12 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	}
 	if cfg.IdleTimeout <= 0 {
 		cfg.IdleTimeout = 5 * time.Minute
+	}
+	if cfg.Format == 0 {
+		cfg.Format = snapshot.Version
+	}
+	if !snapshot.Readable(cfg.Format) {
+		return nil, fmt.Errorf("build: unknown snapshot format %d", cfg.Format)
 	}
 	for _, p := range cfg.Excludes {
 		if !snapshot.ValidExclude(p) {
@@ -250,7 +267,17 @@ func (b *builder) run(ctx context.Context) error {
 	// Leftovers of a build that was killed, and the snapshot before the
 	// current one: the disk has to hold the current snapshot and the new
 	// one together, and should not hold a third.
-	if err := errors.Join(os.RemoveAll(b.scratch), snapshot.Prune(b.cfg.Root)); err != nil {
+	if err := os.RemoveAll(b.scratch); err != nil {
+		return err
+	}
+	held, err := snapshot.Prune(b.cfg.Root)
+	if err != nil {
+		return err
+	}
+	if len(held) > 0 {
+		b.log.Warn("keeping snapshots that exports are still reading", "snapshots", held)
+	}
+	if err := b.chooseFormat(); err != nil {
 		return err
 	}
 	b.out = filepath.Join(b.scratch, "snapshot")
@@ -285,7 +312,7 @@ func (b *builder) run(ctx context.Context) error {
 		return fmt.Errorf("build: accounts: %w", err)
 	}
 	if err := snapshot.WriteManifest(b.out, snapshot.Manifest{
-		Version: snapshot.Version, Cursor: b.cursor, TimeUS: b.timeUS,
+		Version: b.format, Cursor: b.cursor, TimeUS: b.timeUS,
 		BuiltAt: b.cfg.Now().UTC(), Excludes: b.cfg.Excludes, Collections: collections,
 	}); err != nil {
 		return err
@@ -295,6 +322,49 @@ func (b *builder) run(ctx context.Context) error {
 	}
 	b.report.Snapshot = fmt.Sprint(b.cursor)
 	return nil
+}
+
+// chooseFormat settles the format of the new snapshot. Changing format
+// rewrites every collection, so the new snapshot must fit beside the
+// current one, with a margin for the archive and the build's sorted runs.
+// When it would not, the build keeps the current format and says so.
+func (b *builder) chooseFormat() error {
+	b.format = b.cfg.Format
+	if b.prev != nil && b.prev.Manifest.Version != b.format {
+		// The whole snapshot is written again: its frames, about 3 percent
+		// more for the blocks frame files leave partly empty and the hidden
+		// records, and a margin for the sorted runs, accounts.zst and the
+		// archive's growth meanwhile.
+		var bytes uint64
+		for _, c := range b.prev.Manifest.Collections {
+			bytes += uint64(c.Bytes)
+		}
+		need := bytes + bytes*3/100 + 1536<<20
+		free, err := freeSpace(b.cfg.Root)
+		if err != nil {
+			return err
+		}
+		if free < need {
+			b.log.Warn("not enough free space to change the snapshot format; keeping it",
+				"current", b.prev.Manifest.Version, "wanted", b.format, "free", free, "need", need)
+			b.format = b.prev.Manifest.Version
+		} else {
+			b.log.Info("changing the snapshot format", "from", b.prev.Manifest.Version, "to", b.format, "free", free, "need", need)
+		}
+	}
+	b.split = b.format >= 2
+	b.report.Format = b.format
+	return nil
+}
+
+// freeSpace is the space available to unprivileged users on dir's
+// filesystem. Tests replace it.
+var freeSpace = func(dir string) (uint64, error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		return 0, err
+	}
+	return st.Bavail * uint64(st.Bsize), nil
 }
 
 // witnessed is when the source first saw an event.

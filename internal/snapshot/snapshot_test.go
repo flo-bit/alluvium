@@ -2,6 +2,7 @@ package snapshot
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -113,8 +114,13 @@ func testRecords(n int) []testRecord {
 
 func writeFile(t *testing.T, records []testRecord) *File {
 	t.Helper()
+	return writeFileSplit(t, records, true)
+}
+
+func writeFileSplit(t *testing.T, records []testRecord, split bool) *File {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "x.zst")
-	w := NewWriter(path)
+	w := NewWriter(path, split)
 	for _, r := range records {
 		if err := w.Add([]byte(r.did), []byte(r.rkey), r.line); err != nil {
 			t.Fatal(err)
@@ -126,7 +132,7 @@ func writeFile(t *testing.T, records []testRecord) *File {
 	if w.Records != uint64(len(records)) {
 		t.Fatalf("wrote %d records, want %d", w.Records, len(records))
 	}
-	f, err := OpenFile(path)
+	f, err := OpenFile(path, split)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +142,99 @@ func writeFile(t *testing.T, records []testRecord) *File {
 
 func TestFile(t *testing.T) {
 	records := testRecords(3000)
-	f := writeFile(t, records)
+	one, split := writeFileSplit(t, records, false), writeFileSplit(t, records, true)
+	for _, f := range []*File{one, split} {
+		testFile(t, f, records)
+	}
+	// Both store the same frames and index them alike, but for offsets.
+	whole, _ := io.ReadAll(one.From(0))
+	parts, _ := io.ReadAll(split.From(0))
+	if !bytes.Equal(whole, parts) || len(one.Frames) != len(split.Frames) {
+		t.Fatal("a split file holds other frames")
+	}
+	for i := range one.Frames {
+		a, b := one.Frames[i], split.Frames[i]
+		a.Offset = 0
+		if a != b {
+			t.Fatalf("frame %d indexed as %+v and %+v", i, a, b)
+		}
+	}
+	files, _ := filepath.Glob(filepath.Join(filepath.Dir(split.path), "*"))
+	if len(files) != len(split.Frames)+1 {
+		t.Errorf("a split file of %d frames is %d files", len(split.Frames), len(files))
+	}
+	// Copying frames from either into either gives the same files.
+	for _, src := range []*File{one, split} {
+		for _, toSplit := range []bool{false, true} {
+			path := filepath.Join(t.TempDir(), "y.zst")
+			w := NewWriter(path, toSplit)
+			for i := range src.Frames {
+				if err := w.Copy(src, i); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if linked := src.split && toSplit; (w.Written == 0) != linked || w.Bytes != int64(len(whole)) || w.Copied != len(src.Frames) {
+				t.Errorf("copy from split=%v to split=%v: written %d, bytes %d", src.split, toSplit, w.Written, w.Bytes)
+			}
+			f, err := OpenFile(path, toSplit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, _ := io.ReadAll(f.From(0))
+			idx, _ := os.ReadFile(IndexPath(path))
+			want, _ := os.ReadFile(IndexPath(map[bool]string{false: one.path, true: split.path}[toSplit]))
+			if !bytes.Equal(got, whole) || !bytes.Equal(idx, want) {
+				t.Errorf("copy from split=%v to split=%v differs", src.split, toSplit)
+			}
+			_ = f.Close()
+		}
+	}
+	// Files and LinkFiles carry a collection over whole.
+	for _, src := range []*File{one, split} {
+		to := filepath.Join(t.TempDir(), "z.zst")
+		if err := LinkFiles(src.path, to, src.split); err != nil {
+			t.Fatal(err)
+		}
+		f, err := OpenFile(to, src.split)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := io.ReadAll(f.From(0)); !bytes.Equal(got, whole) {
+			t.Errorf("linked split=%v differs", src.split)
+		}
+		_ = f.Close()
+	}
+	if err := LinkFiles(filepath.Join(t.TempDir(), "none.zst"), filepath.Join(t.TempDir(), "n.zst"), true); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("linking nothing: %v", err)
+	}
+}
+
+// A split collection whose frame files do not match the index fails to
+// read instead of sending something else.
+func TestSplitFileDamage(t *testing.T) {
+	f := writeFileSplit(t, testRecords(300), true)
+	if err := os.WriteFile(f.framePath(1), []byte("short"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(f.From(0)); err == nil {
+		t.Error("read a damaged collection without an error")
+	}
+	if _, err := f.Lines(1); err == nil {
+		t.Error("decoded a damaged frame")
+	}
+	if err := os.Remove(f.framePath(2)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(f.From(2)); err == nil {
+		t.Error("read a missing frame without an error")
+	}
+}
+
+func testFile(t *testing.T, f *File, records []testRecord) {
+	t.Helper()
 	if len(f.Frames) < 20 {
 		t.Fatalf("only %d frames", len(f.Frames))
 	}
@@ -208,7 +306,7 @@ func TestFrameBoundariesAreContentDefined(t *testing.T) {
 	after := writeFile(t, slices.Insert(slices.Clone(records), at+1, testRecord{k.DID, k.Rkey, line}))
 
 	frame := func(f *File, i int) string {
-		raw, _ := io.ReadAll(io.NewSectionReader(f.f, f.Frames[i].Offset, f.Frames[i].Length))
+		raw, _ := f.Frame(i)
 		return string(raw)
 	}
 	old := map[string]bool{}
@@ -230,7 +328,7 @@ func TestFrameSizes(t *testing.T) {
 	// Small and large records give frames of about the same size.
 	for _, words := range []int{2, 200} {
 		path := filepath.Join(t.TempDir(), "x.zst")
-		w := NewWriter(path)
+		w := NewWriter(path, true)
 		line := []byte(`{"uri":"at://d/x/r","record":"` + strings.Repeat("word ", words) + `"}`)
 		total := 0
 		for i := 0; i < 4_000_000/len(line); i++ {
@@ -249,8 +347,10 @@ func TestFrameSizes(t *testing.T) {
 
 func TestEmptyWriterLeavesNoFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "x.zst")
-	if err := NewWriter(path).Close(); err != nil {
-		t.Fatal(err)
+	for _, split := range []bool{false, true} {
+		if err := NewWriter(path, split).Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if entries, _ := os.ReadDir(filepath.Dir(path)); len(entries) != 0 {
 		t.Errorf("left %d files", len(entries))
@@ -343,16 +443,36 @@ func TestPublish(t *testing.T) {
 	}
 	// Publishing removes nothing; pruning leaves the current snapshot.
 	holds("12", "5", "9", "current")
-	if err := Prune(root); err != nil {
+	// A held snapshot outlives a Prune, and goes with the next.
+	old, err := Open(filepath.Join(root, "9"))
+	if err != nil {
 		t.Fatal(err)
 	}
+	release, err := old.Hold()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if held, err := Prune(root); err != nil || !slices.Equal(held, []string{"9"}) {
+		t.Fatalf("prune: held %q, %v", held, err)
+	}
+	holds("12", "9", "current")
+	release()
+	if held, err := Prune(root); err != nil || len(held) > 0 {
+		t.Fatalf("prune: held %q, %v", held, err)
+	}
 	holds("12", "current")
+	if _, err := old.Hold(); err == nil {
+		t.Error("held a removed snapshot")
+	}
 
-	// Another format is refused, not misread.
+	// Format 1 is read; another format is refused, not misread.
 	raw, _ := os.ReadFile(filepath.Join(snap.Dir, "manifest.json"))
-	_ = os.WriteFile(filepath.Join(snap.Dir, "manifest.json"), bytes.Replace(raw, []byte(`"version": 1`), []byte(`"version": 99`), 1), 0o644)
-	if _, err := Current(root); err == nil || !strings.Contains(err.Error(), "format version") {
-		t.Errorf("other version: %v", err)
+	for version, readable := range map[int]bool{1: true, 2: true, 0: false, 3: false, 99: false} {
+		_ = os.WriteFile(filepath.Join(snap.Dir, "manifest.json"), bytes.Replace(raw, []byte(`"version": 2`), fmt.Appendf(nil, `"version": %d`, version), 1), 0o644)
+		snap, err := Current(root)
+		if readable && (err != nil || snap.Split() != (version == 2)) || !readable && (err == nil || !strings.Contains(err.Error(), "format version")) {
+			t.Errorf("version %d: %v", version, err)
+		}
 	}
 }
 

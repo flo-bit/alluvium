@@ -13,6 +13,7 @@ import (
 	_ "net/http/pprof"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -58,6 +59,13 @@ func env(key, fallback string) string {
 func envDuration(key string, fallback time.Duration) time.Duration {
 	if d, err := time.ParseDuration(os.Getenv(key)); err == nil {
 		return d
+	}
+	return fallback
+}
+
+func envInt(key string, fallback int) int {
+	if n, err := strconv.Atoi(os.Getenv(key)); err == nil {
+		return n
 	}
 	return fallback
 }
@@ -124,6 +132,7 @@ func runBuild(ctx context.Context, logger *slog.Logger, args []string) error {
 	source := fs.String("jetstream", env("ALLUVIUM_JETSTREAM", "http://127.0.0.1:8080"), "Jetstream v2 host to read events from")
 	through := fs.Uint64("through", 0, "last sequence number to include; by default every event witnessed before the build started")
 	deny := fs.String("deny", env("ALLUVIUM_DENY_COLLECTIONS", "app.bsky.*,chat.bsky.*"), "collections to leave out of the snapshot (exact or prefix.*), published so clients know")
+	format := fs.Int("format", envInt("ALLUVIUM_SNAPSHOT_FORMAT", 0), "snapshot format to write: 2 (a file per frame) or 1 (a file per collection); 0 for the default, 2")
 	sortMB := fs.Int("sort-memory-mb", 128, "events held in memory before they are spilled to disk, in MiB")
 	downloads := fs.Int("download-concurrency", 1, "parallel archive downloads; each holds a segment (about 270 MB) in memory")
 	idle := fs.Duration("idle-timeout", 5*time.Minute, "build from what was read when the source delivers nothing for this long")
@@ -135,7 +144,7 @@ func runBuild(ctx context.Context, logger *slog.Logger, args []string) error {
 	report, err := build.Run(ctx, build.Config{
 		Root:   *snapshots,
 		Source: build.Jetstream(*source, *downloads, logger), Through: *through,
-		Excludes: splitList(*deny), SortMemory: *sortMB << 20, IdleTimeout: *idle,
+		Excludes: splitList(*deny), Format: *format, SortMemory: *sortMB << 20, IdleTimeout: *idle,
 		Logger: logger,
 	})
 	if report != nil {

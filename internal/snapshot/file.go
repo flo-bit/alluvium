@@ -16,10 +16,11 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-// A collection file is a sequence of independent zstd frames. Each frame
-// holds whole export lines in key order, every line ended by a newline.
-// The concatenation of any run of frames is a valid zstd stream, so an
-// export sends frames as they are stored.
+// A collection is a sequence of independent zstd frames. Each frame holds
+// whole export lines in key order, every line ended by a newline. The
+// concatenation of any run of frames is a valid zstd stream, so an export
+// sends frames as they are stored. A collection's frames are one file, or,
+// split (format 2), a file each; see Writer.
 //
 // Frame boundaries are content-defined: a frame ends after a record chosen
 // by a hash of its key, within a minimum and a maximum size. Where a frame
@@ -82,12 +83,16 @@ func endsFrame(did, rkey []byte, lineLen int) bool {
 	return h/uint64(lineLen+1) < math.MaxUint64/uint64(frameAvg)
 }
 
-// Writer writes one collection file and its index. The file is created
-// with the first frame; a writer that receives no records leaves nothing
-// behind.
+// Writer writes one collection's data or hidden records and its index.
+// A split collection stores each frame in a file of its own,
+// <base>-<n>.zst, so that a build hard-links the frames it keeps instead
+// of copying them; otherwise the frames are one file, <base>.zst, as in
+// format 1. The index is <base>.idx. A writer that receives no records
+// leaves nothing behind.
 type Writer struct {
-	path   string
-	f      *os.File
+	path   string // <base>.zst
+	split  bool
+	f      *os.File // the one file of a collection that is not split
 	w      *bufio.Writer
 	offset int64
 	frames []Frame
@@ -96,15 +101,18 @@ type Writer struct {
 	n         int
 	did, rkey string // key of the first pending record
 
-	// Records and Bytes total what has been written. Encoded and Copied
-	// count frames compressed here and frames taken over from Copy.
+	// Records and Bytes total what the collection holds. Encoded and
+	// Copied count frames compressed here and frames taken over from Copy.
+	// Written counts the bytes written; the rest were hard-linked.
 	Records uint64
 	Bytes   int64
 	Encoded int
 	Copied  int
+	Written int64
 }
 
-func NewWriter(path string) *Writer { return &Writer{path: path} }
+// NewWriter writes the collection at path (<base>.zst), split or not.
+func NewWriter(path string, split bool) *Writer { return &Writer{path: path, split: split} }
 
 // Add appends a record. Records must arrive in key order.
 func (w *Writer) Add(did, rkey, line []byte) error {
@@ -128,10 +136,10 @@ func (w *Writer) flush() error {
 		return nil
 	}
 	frame := Compress(w.pending)
-	err := w.append(Frame{Records: w.n, DID: w.did, Rkey: w.rkey}, bytes.NewReader(frame), int64(len(frame)))
+	fr := Frame{Records: w.n, DID: w.did, Rkey: w.rkey, Length: int64(len(frame))}
 	w.pending, w.n = w.pending[:0], 0
 	w.Encoded++
-	return err
+	return w.write(fr, frame)
 }
 
 // Copy appends frame i of src as it is. That is only correct when the
@@ -139,43 +147,72 @@ func (w *Writer) flush() error {
 // would have received next; if it is the last frame of src, which ended
 // with the file instead of at a chosen record, no record may follow it
 // here either. Add would then have written the same bytes.
+//
+// From a split collection into a split one, the frame is hard-linked.
 func (w *Writer) Copy(src *File, i int) error {
 	if !w.AtBoundary() {
 		return errors.New("snapshot: frame copied into the middle of a frame")
 	}
-	fr := src.Frames[i]
 	w.Copied++
-	return w.append(fr, io.NewSectionReader(src.f, fr.Offset, fr.Length), fr.Length)
-}
-
-func (w *Writer) append(fr Frame, r io.Reader, length int64) error {
-	if w.f == nil {
-		f, err := os.Create(w.path)
-		if err != nil {
+	fr := src.Frames[i]
+	if w.split && src.split {
+		if err := os.Link(src.framePath(i), framePath(w.path, len(w.frames))); err != nil {
 			return err
 		}
-		w.f, w.w = f, bufio.NewWriterSize(f, 1<<20)
+		w.add(fr)
+		return nil
 	}
-	if n, err := io.Copy(w.w, r); err != nil {
+	raw, err := src.Frame(i)
+	if err != nil {
 		return err
-	} else if n != length {
-		return fmt.Errorf("snapshot: short frame in %s", w.path)
 	}
-	fr.Offset, fr.Length = w.offset, length
-	w.frames = append(w.frames, fr)
-	w.offset += length
-	w.Bytes += length
-	w.Records += uint64(fr.Records)
+	return w.write(fr, raw)
+}
+
+func (w *Writer) write(fr Frame, raw []byte) error {
+	if w.split {
+		if err := os.WriteFile(framePath(w.path, len(w.frames)), raw, 0o644); err != nil {
+			return err
+		}
+	} else {
+		if w.f == nil {
+			f, err := os.Create(w.path)
+			if err != nil {
+				return err
+			}
+			w.f, w.w = f, bufio.NewWriterSize(f, 1<<20)
+		}
+		if _, err := w.w.Write(raw); err != nil {
+			return err
+		}
+	}
+	w.Written += int64(len(raw))
+	w.add(fr)
 	return nil
 }
 
-// Close ends the last frame and writes the index beside the file.
+func (w *Writer) add(fr Frame) {
+	fr.Offset = w.offset
+	if w.split {
+		// Each frame is a file of its own; offsets would only make
+		// otherwise equal indexes differ.
+		fr.Offset = 0
+	}
+	w.frames = append(w.frames, fr)
+	w.offset += fr.Length
+	w.Bytes += fr.Length
+	w.Records += uint64(fr.Records)
+}
+
+// Close ends the last frame and writes the index.
 func (w *Writer) Close() error {
-	if err := w.flush(); err != nil || w.f == nil {
+	if err := w.flush(); err != nil || len(w.frames) == 0 {
 		return err
 	}
-	if err := errors.Join(w.w.Flush(), w.f.Close()); err != nil {
-		return err
+	if w.f != nil {
+		if err := errors.Join(w.w.Flush(), w.f.Close()); err != nil {
+			return err
+		}
 	}
 	return writeIndex(IndexPath(w.path), w.frames)
 }
@@ -187,7 +224,53 @@ func (w *Writer) Abort() {
 	}
 }
 
-// IndexPath is where the index of the collection file at path lives.
+// framePath is the file of frame i of the split collection at path
+// (<base>.zst): <base>-<i>.zst.
+func framePath(path string, i int) string {
+	return fmt.Sprintf("%s-%06d.zst", strings.TrimSuffix(path, ".zst"), i)
+}
+
+// Files lists the files of the collection at path, index first: the
+// index and its one file or, split, a file per frame. It reads the index
+// for the number of frames. LinkFiles hard-links them to another path.
+func Files(path string, split bool) ([]string, error) {
+	files := []string{IndexPath(path)}
+	if !split {
+		return append(files, path), nil
+	}
+	frames, err := readIndex(IndexPath(path))
+	if err != nil {
+		return nil, err
+	}
+	for i := range frames {
+		files = append(files, framePath(path, i))
+	}
+	return files, nil
+}
+
+// LinkFiles hard-links every file of the collection at from to the same
+// collection at to. It reports os.ErrNotExist if there is none.
+func LinkFiles(from, to string, split bool) error {
+	src, err := Files(from, split)
+	if err != nil {
+		return err
+	}
+	dst := []string{IndexPath(to), to}
+	if split {
+		dst = dst[:1]
+		for i := range len(src) - 1 {
+			dst = append(dst, framePath(to, i))
+		}
+	}
+	for i := range src {
+		if err := os.Link(src[i], dst[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// IndexPath is the index of the collection at path (<base>.zst).
 func IndexPath(path string) string { return strings.TrimSuffix(path, ".zst") + ".idx" }
 
 func writeIndex(path string, frames []Frame) error {
@@ -201,15 +284,8 @@ func writeIndex(path string, frames []Frame) error {
 	return os.WriteFile(path, buf.Bytes(), 0o644)
 }
 
-// File reads a collection file through its index.
-type File struct {
-	f      *os.File
-	Frames []Frame
-}
-
-// OpenFile opens a collection file and loads its index.
-func OpenFile(path string) (*File, error) {
-	raw, err := os.ReadFile(IndexPath(path))
+func readIndex(path string) ([]Frame, error) {
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -218,37 +294,192 @@ func OpenFile(path string) (*File, error) {
 	for dec.More() {
 		var fr Frame
 		if err := dec.Decode(&fr); err != nil {
-			return nil, fmt.Errorf("snapshot: index of %s: %w", path, err)
+			return nil, fmt.Errorf("snapshot: %s: %w", path, err)
 		}
 		frames = append(frames, fr)
 	}
-	f, err := os.Open(path)
+	return frames, nil
+}
+
+// File reads a collection through its index.
+type File struct {
+	Frames []Frame
+	path   string
+	split  bool
+	f      *os.File // the one file of a collection that is not split
+}
+
+// OpenFile opens the collection at path (<base>.zst), split or not. A
+// split collection's frame files are opened as they are read.
+func OpenFile(path string, split bool) (*File, error) {
+	frames, err := readIndex(IndexPath(path))
 	if err != nil {
 		return nil, err
 	}
-	return &File{f: f, Frames: frames}, nil
+	f := &File{Frames: frames, path: path, split: split}
+	if !split {
+		if f.f, err = os.Open(path); err != nil {
+			return nil, err
+		}
+	}
+	return f, nil
 }
 
-func (f *File) Close() error { return f.f.Close() }
+func (f *File) Close() error {
+	if f.f != nil {
+		return f.f.Close()
+	}
+	return nil
+}
+
+func (f *File) framePath(i int) string { return framePath(f.path, i) }
+
+// Frame returns the stored bytes of frame i.
+func (f *File) Frame(i int) ([]byte, error) { return f.ReadFrame(i, nil) }
+
+// ReadFrame returns the stored bytes of frame i, in buf if it is large
+// enough.
+func (f *File) ReadFrame(i int, buf []byte) ([]byte, error) {
+	length := f.Frames[i].Length
+	if int64(cap(buf)) < length+1 {
+		buf = make([]byte, length+1)
+	}
+	if !f.split {
+		_, err := f.f.ReadAt(buf[:length], f.Frames[i].Offset)
+		return buf[:length], err
+	}
+	return readExactly(f.framePath(i), buf[:length+1], length)
+}
 
 // Lines returns the decoded lines of frame i, each ended by a newline.
 func (f *File) Lines(i int) ([]byte, error) {
-	fr := f.Frames[i]
-	raw := make([]byte, fr.Length)
-	if _, err := f.f.ReadAt(raw, fr.Offset); err != nil {
+	raw, err := f.Frame(i)
+	if err != nil {
 		return nil, err
 	}
 	return decoder.DecodeAll(raw, nil)
 }
 
-// From returns the file's bytes from frame i to the end.
+// From returns the stored bytes from frame i to the end: a zstd stream of
+// whole frames, the same bytes whether the collection is split or not.
 func (f *File) From(i int) io.Reader {
 	if i >= len(f.Frames) {
 		return strings.NewReader("")
 	}
-	last := f.Frames[len(f.Frames)-1]
-	start := f.Frames[i].Offset
-	return io.NewSectionReader(f.f, start, last.Offset+last.Length-start)
+	if !f.split {
+		last := f.Frames[len(f.Frames)-1]
+		start := f.Frames[i].Offset
+		return io.NewSectionReader(f.f, start, last.Offset+last.Length-start)
+	}
+	return &frameReader{f: f, next: i}
+}
+
+// frameReader reads a split collection's frame files in order, one open
+// at a time.
+type frameReader struct {
+	f    *File
+	next int
+	cur  *os.File
+	left int64 // bytes of the open frame not read yet
+}
+
+func (r *frameReader) Read(p []byte) (int, error) {
+	for {
+		if r.cur == nil {
+			if r.next >= len(r.f.Frames) {
+				return 0, io.EOF
+			}
+			cur, err := os.Open(r.f.framePath(r.next))
+			if err != nil {
+				return 0, err
+			}
+			r.cur, r.left = cur, r.f.Frames[r.next].Length
+			r.next++
+		}
+		n, err := r.cur.Read(p)
+		r.left -= int64(n)
+		if r.left < 0 {
+			return n, fmt.Errorf("snapshot: %s is longer than its index says", r.cur.Name())
+		}
+		if err == io.EOF {
+			name := r.cur.Name()
+			_ = r.cur.Close()
+			r.cur = nil
+			if r.left != 0 {
+				return n, fmt.Errorf("snapshot: %s is shorter than its index says", name)
+			}
+			if n == 0 {
+				continue
+			}
+			return n, nil
+		}
+		return n, err
+	}
+}
+
+// WriteTo writes the remaining frames to w, each read whole into one
+// buffer: an export spends most of its time on files this way, not on
+// system calls.
+func (r *frameReader) WriteTo(w io.Writer) (int64, error) {
+	var total int64
+	if r.cur != nil {
+		// Read already started a frame; finish it the slow way.
+		for r.cur != nil {
+			var buf [32 << 10]byte
+			n, err := r.Read(buf[:])
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return total, werr
+			}
+			total += int64(n)
+			if err != nil {
+				return total, err
+			}
+		}
+	}
+	var buf []byte
+	for ; r.next < len(r.f.Frames); r.next++ {
+		raw, err := r.f.ReadFrame(r.next, buf)
+		if err != nil {
+			return total, err
+		}
+		buf = raw
+		n, err := w.Write(raw)
+		total += int64(n)
+		if err != nil {
+			return total, err
+		}
+	}
+	return total, nil
+}
+
+// readExactly reads the file at path, which must hold length bytes, into
+// buf, which has room for one byte more to tell a longer file.
+func readExactly(path string, buf []byte, length int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	n, err := io.ReadFull(f, buf)
+	switch {
+	case err == io.ErrUnexpectedEOF || err == io.EOF:
+		if int64(n) != length {
+			return nil, fmt.Errorf("snapshot: %s holds %d bytes, its index says %d", path, n, length)
+		}
+		return buf[:n], nil
+	case err != nil:
+		return nil, err
+	default:
+		return nil, fmt.Errorf("snapshot: %s is longer than its index says", path)
+	}
+}
+
+// Close releases the open frame file, for a reader not read to its end.
+func (r *frameReader) Close() error {
+	if r.cur != nil {
+		return r.cur.Close()
+	}
+	return nil
 }
 
 // Find returns the frame that holds the record with this key if the file

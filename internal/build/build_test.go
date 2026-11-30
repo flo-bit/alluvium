@@ -112,7 +112,7 @@ func read(t *testing.T, root string) state {
 			}
 			var got uint64
 			if want > 0 {
-				f, err := snapshot.OpenFile(path)
+				f, err := snapshot.OpenFile(path, snap.Split())
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -144,8 +144,8 @@ func read(t *testing.T, root string) state {
 					}
 				}
 				_ = f.Close()
-			} else if _, err := os.Stat(path); err == nil {
-				t.Fatalf("%s exists but the manifest lists no records in it", path)
+			} else if files, _ := filepath.Glob(strings.TrimSuffix(path, ".zst") + "*"); len(files) > 0 {
+				t.Fatalf("%s exists but the manifest lists no records in it", files[0])
 			}
 			if got != want {
 				t.Fatalf("%s: %d records in %s, manifest says %d", c.NSID, got, path, want)
@@ -495,6 +495,10 @@ func TestIncrementalReusesFrames(t *testing.T) {
 	if report.FramesEncoded > 3 || report.FramesCopied < 50 {
 		t.Errorf("encoded %d frames and copied %d", report.FramesEncoded, report.FramesCopied)
 	}
+	// Format 2 links the frames it copies: it writes only those it encodes.
+	if report.BytesWritten*20 > report.BytesLinked {
+		t.Errorf("wrote %d bytes and linked %d", report.BytesWritten, report.BytesLinked)
+	}
 	report = run(t, root, events, n+2)
 	if report.CollectionsRebuilt != 0 || report.CollectionsLinked != 5 || report.Snapshot != fmt.Sprint(n+2) {
 		t.Errorf("an event without records: %+v", report)
@@ -576,14 +580,14 @@ func TestPrunesOldSnapshots(t *testing.T) {
 	}
 }
 
-// A snapshot in another format is not read: the build starts over.
+// A snapshot in an unknown format is not read: the build starts over.
 func TestRebuildsOtherFormat(t *testing.T) {
 	events := number([]jetstream.Event{put(alice, "x.post", "1", "a"), put(alice, "x.post", "2", "b")})
 	root := t.TempDir()
 	run(t, root, events, 1)
 	manifest := filepath.Join(root, "1", "manifest.json")
 	raw, _ := os.ReadFile(manifest)
-	if err := os.WriteFile(manifest, bytes.Replace(raw, []byte(`"version": 1`), []byte(`"version": 0`), 1), 0o644); err != nil {
+	if err := os.WriteFile(manifest, bytes.Replace(raw, []byte(`"version": 2`), []byte(`"version": 99`), 1), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	report := run(t, root, events, 2)
@@ -591,6 +595,64 @@ func TestRebuildsOtherFormat(t *testing.T) {
 		t.Errorf("report: %+v", report)
 	}
 	equal(t, read(t, root), fold(events))
+}
+
+// Builds convert between format 1 (a file per collection) and format 2 (a
+// file per frame) in either direction, and write what a build from
+// scratch in the target format writes. A conversion that would not fit
+// on the disk keeps the current format.
+func TestFormats(t *testing.T) {
+	events := randomEvents(20000)
+	build := func(root string, through, format int) *Report {
+		t.Helper()
+		report, err := Run(context.Background(), Config{
+			Root: root, Source: source(events), Through: uint64(through), Format: format,
+			Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Now:        func() time.Time { return time.Unix(1_800_000_000, 0) },
+			SortMemory: 1 << 20,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return report
+	}
+	want := map[int]map[string]string{}
+	for _, format := range []int{1, 2} {
+		root := t.TempDir()
+		build(root, len(events), format)
+		equal(t, read(t, root), fold(events))
+		want[format] = tree(t, root)
+	}
+	if len(want[2]) <= len(want[1]) {
+		t.Fatalf("format 2 has %d files, format 1 %d", len(want[2]), len(want[1]))
+	}
+
+	for _, formats := range [][]int{{1, 2}, {2, 1}, {1, 1, 2}, {2, 2, 2}, {1, 2, 1}} {
+		root := t.TempDir()
+		for i, format := range formats {
+			build(root, 5000*(i+1), format)
+		}
+		last := formats[len(formats)-1]
+		report := build(root, len(events), last)
+		sameTree(t, fmt.Sprint("formats ", formats), tree(t, root), want[last])
+		if report.Format != last {
+			t.Errorf("formats %v: wrote format %d", formats, report.Format)
+		}
+	}
+
+	// Not enough space: format 1 stays, and is converted once there is.
+	defer func(f func(string) (uint64, error)) { freeSpace = f }(freeSpace)
+	freeSpace = func(string) (uint64, error) { return 1 << 30, nil }
+	root := t.TempDir()
+	build(root, 9000, 1)
+	if report := build(root, 12000, 2); report.Format != 1 {
+		t.Errorf("converted without space: %+v", report)
+	}
+	freeSpace = func(string) (uint64, error) { return 1 << 40, nil }
+	if report := build(root, len(events), 2); report.Format != 2 {
+		t.Errorf("did not convert: %+v", report)
+	}
+	sameTree(t, "converted late", tree(t, root), want[2])
 }
 
 // Events that cannot become export lines are dropped, not exported broken.
@@ -769,5 +831,128 @@ func TestInvalidExcludes(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "exclude") {
 			t.Errorf("exclude %q: err = %v", bad, err)
 		}
+	}
+}
+
+// Accounts with many records span frames, so the frames around a change
+// are copied while the merge still learns whether each account it touches
+// has records left: one record added to a long run, the last record of an
+// account at a frame's start or end removed, a whole account removed, an
+// account whose first record is new and starts before a copied frame.
+func TestCopiesAroundAccountsSpanningFrames(t *testing.T) {
+	filler := strings.Repeat("lorem ipsum ", 30)
+	var base []jetstream.Event
+	dids := []string{"did:plc:a", "did:plc:b", "did:plc:c", "did:plc:d", "did:plc:e"}
+	for _, did := range dids {
+		for i := range 300 {
+			base = append(base, put(did, "x.post", fmt.Sprintf("r%04d", i*2), did+filler))
+		}
+		base = append(base, put(did, "x.other", "1", "o"))
+	}
+	r := rand.New(rand.NewPCG(5, 6))
+	for round := range 60 {
+		events := slices.Clone(base)
+		var tail []jetstream.Event
+		for range 1 + r.IntN(4) {
+			did := dids[r.IntN(len(dids))]
+			switch r.IntN(7) {
+			case 5: // a prefix of the account's records
+				for i := range 1 + r.IntN(299) {
+					tail = append(tail, del(did, "x.post", fmt.Sprintf("r%04d", i*2)))
+				}
+			case 6: // a suffix
+				for i := r.IntN(300); i < 300; i++ {
+					tail = append(tail, del(did, "x.post", fmt.Sprintf("r%04d", i*2)))
+				}
+			case 0:
+				tail = append(tail, put(did, "x.post", fmt.Sprintf("r%04d", r.IntN(600)), "new"))
+			case 1:
+				tail = append(tail, del(did, "x.post", fmt.Sprintf("r%04d", r.IntN(300)*2)))
+			case 2:
+				for i := range 300 {
+					tail = append(tail, del(did, "x.post", fmt.Sprintf("r%04d", i*2)))
+				}
+			case 3:
+				tail = append(tail, put("did:plc:"+did[8:]+"0", "x.post", "a", "new account"))
+			default:
+				tail = append(tail, sync(did), put(did, "x.post", "r0001", "after sync"))
+			}
+		}
+		events = number(append(events, tail...))
+		root, full := t.TempDir(), t.TempDir()
+		run(t, root, events, len(base))
+		run(t, root, events, len(events))
+		run(t, full, events, len(events))
+		equal(t, read(t, root), fold(events))
+		sameTree(t, fmt.Sprint("round ", round), tree(t, root), tree(t, full))
+		if got, want := accounts(t, root), accounts(t, full); !slices.Equal(got, want) {
+			t.Fatalf("round %d: accounts %q, want %q", round, got, want)
+		}
+	}
+}
+
+// Deletions aligned with frame boundaries, where a copied frame holds the
+// only records an account has left: the records of exactly one frame, and
+// an account's records from a frame's start to its end.
+func TestCopiesAtFrameEdges(t *testing.T) {
+	filler := strings.Repeat("lorem ipsum ", 30)
+	var base []jetstream.Event
+	for _, did := range []string{"did:plc:a", "did:plc:b", "did:plc:c", "did:plc:d"} {
+		for i := range 200 {
+			base = append(base, put(did, "x.post", fmt.Sprintf("r%04d", i), did+filler))
+		}
+	}
+	base = number(base)
+	root := t.TempDir()
+	run(t, root, base, len(base))
+	snap, _ := snapshot.Current(root)
+	c, _ := snap.Collection("x.post")
+	f, err := snapshot.OpenFile(snap.DataPath(c), snap.Split())
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := func(i int) []string { // URIs in frame i
+		lines, _ := f.Lines(i)
+		var out []string
+		for len(lines) > 0 {
+			_, did, rkey, rest, _ := snapshot.NextLine(lines)
+			out = append(out, string(did)+" "+string(rkey))
+			lines = rest
+		}
+		return out
+	}
+	var cases [][]string
+	for i := range f.Frames {
+		cases = append(cases, keys(i)) // one whole frame
+		if i > 0 {
+			// The rest of the account the frame starts with.
+			did := f.Frames[i].DID
+			var rest []string
+			for j := i; j < len(f.Frames); j++ {
+				for _, k := range keys(j) {
+					if strings.HasPrefix(k, did+" ") {
+						rest = append(rest, k)
+					}
+				}
+			}
+			cases = append(cases, rest)
+		}
+	}
+	_ = f.Close()
+	for n, deletes := range cases {
+		events := slices.Clone(base)
+		for _, k := range deletes {
+			did, rkey, _ := strings.Cut(k, " ")
+			events = append(events, del(did, "x.post", rkey))
+		}
+		events = number(events)
+		incremental, full := t.TempDir(), t.TempDir()
+		run(t, incremental, events, len(base))
+		run(t, incremental, events, len(events))
+		run(t, full, events, len(events))
+		if got, want := accounts(t, incremental), accounts(t, full); !slices.Equal(got, want) {
+			t.Fatalf("case %d: accounts %q, want %q", n, got, want)
+		}
+		sameTree(t, fmt.Sprint("case ", n), tree(t, incremental), tree(t, full))
 	}
 }

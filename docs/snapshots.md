@@ -4,10 +4,10 @@
 /var/lib/alluvium/snapshots/
   current -> 51655620          the snapshot being served
   51655620/                    named by its cursor
-    manifest.json              cursor, time, excludes, and per collection its file and counts
-    data/<file>.zst            one collection's export lines, as zstd frames
-    data/<file>.idx            where each frame starts and with which record
-    hidden/<file>.zst, .idx    records of hidden accounts, same format, not served
+    manifest.json              format, cursor, time, excludes, and per collection its file and counts
+    data/<base>.idx            a collection's frames: length, record count, first record
+    data/<base>-<n>.zst        frame n of its export lines, one zstd frame per file
+    hidden/                    records of hidden accounts, same format, not served
     accounts.zst               hidden accounts, and each account's collections
   build.json                   report of the last build
 ```
@@ -20,16 +20,39 @@ the current snapshot excludes, needs a build from scratch; a build refuses
 until the snapshots are removed (see [Deploy](deploy.md)). Malformed
 patterns are refused too.
 
-`zstd -dc data/<file>.zst` prints a collection; `manifest.json` maps NSIDs
-to file names, which are hashes because NSIDs differ by case and can exceed
-a file name. The previous snapshot is kept until the next build for requests
-still reading it.
+`cat data/<base>-*.zst | zstd -dc` prints a collection; `manifest.json`
+maps NSIDs to file names (`file` is `<base>.zst`), which are hashes because
+NSIDs differ by case and can exceed a file name. The previous snapshot is
+kept until the next build. An export holds a shared `flock` on its
+snapshot's directory while it streams, because frame files are opened as
+they are sent; a build leaves a held snapshot for the next build to remove.
 
-**A snapshot is a pure function of the events it covers and its excludes.** A build from
-scratch and any chain of incremental builds write byte-identical files
-(`manifest.json` differs in `built_at`). A change of format is therefore
-handled by building from scratch, never by migration; `alluvium build` does
-that by itself when it finds a snapshot of another format version.
+**A snapshot is a pure function of the events it covers, its excludes and
+its format.** A build from scratch and any chain of incremental builds
+write byte-identical files (`manifest.json` differs in `built_at`).
+
+## Formats
+
+| `version` | Collection files |
+|---|---|
+| 1 | `<base>.zst`, all frames of the collection; the index holds offsets |
+| 2 | `<base>-<n>.zst`, one file per frame; offsets in the index are 0 |
+
+Both store the same frames, so an export sends the same bytes from either.
+Format 2 exists for the disk: a build hard-links every frame it keeps from
+the previous snapshot and writes only the frames it encodes. In format 1 a
+collection with one change was copied whole, so an hourly build wrote about
+8 GB; in format 2 it writes about 0.7 GB. The cost is files: about 100,000
+frame files per snapshot instead of 36,000 collection files, and each file
+wastes part of a block (about 0.25 GB per snapshot).
+
+`alluvium build` writes format 2 unless told otherwise (`-format 1`, or
+`ALLUVIUM_SNAPSHOT_FORMAT=1`), and reads both. A build that changes the
+format rewrites every collection, about the size of a snapshot, without
+downtime: the current snapshot is served until the new one publishes. It
+first checks for free space of the snapshot's size plus 3 percent and
+1.5 GB; with less, it writes the current format again, logs a warning,
+and tries at the next build. Any other version is rebuilt from scratch.
 
 How events fold into records:
 

@@ -51,13 +51,13 @@ type input struct {
 	line      []byte // nil while the record's frame is not decoded
 }
 
-func openInput(path string) (*input, error) {
+func openInput(path string, split bool) (*input, error) {
 	in := &input{}
 	if path == "" {
 		return in, nil
 	}
 	var err error
-	if in.file, err = snapshot.OpenFile(path); err != nil {
+	if in.file, err = snapshot.OpenFile(path, split); err != nil {
 		return nil, err
 	}
 	return in, in.advance()
@@ -109,13 +109,14 @@ func (in *input) skipFrame() error {
 	return in.advance()
 }
 
-// frameEnd is the DID of the first record after the frame the next record
+// frameEnd is the key of the first record after the frame the next record
 // starts; ok is false when that frame is the file's last.
-func (in *input) frameEnd() (did string, ok bool) {
+func (in *input) frameEnd() (did, rkey string, ok bool) {
 	if in.next+1 >= len(in.file.Frames) {
-		return "", false
+		return "", "", false
 	}
-	return in.file.Frames[in.next+1].DID, true
+	fr := in.file.Frames[in.next+1]
+	return fr.DID, fr.Rkey, true
 }
 
 // mergeCollections writes every collection of the new snapshot, in order:
@@ -149,7 +150,8 @@ func (b *builder) mergeCollections(ctx context.Context) ([]snapshot.Collection, 
 		default:
 			nsid = string(d.collection)
 		}
-		if old != nil && !d.in(nsid) && len(b.dirty[nsid]) == 0 {
+		// A collection without changes is linked, unless the format changes.
+		if old != nil && !d.in(nsid) && len(b.dirty[nsid]) == 0 && b.prev.Split() == b.split {
 			if err := b.link(*old); err != nil {
 				return nil, err
 			}
@@ -172,21 +174,16 @@ func (b *builder) mergeCollections(ctx context.Context) ([]snapshot.Collection, 
 	return out, errors.Join(it.Err(), it.Close())
 }
 
-// link carries an unchanged collection over from the previous snapshot.
+// link carries an unchanged collection over from the previous snapshot,
+// which is in the format being written.
 func (b *builder) link(c snapshot.Collection) error {
 	next := snapshot.Snapshot{Dir: b.out}
 	for _, pair := range [][2]string{
 		{b.prev.DataPath(c), next.DataPath(c)},
 		{b.prev.HiddenPath(c), next.HiddenPath(c)},
 	} {
-		for _, index := range []bool{false, true} {
-			from, to := pair[0], pair[1]
-			if index {
-				from, to = snapshot.IndexPath(from), snapshot.IndexPath(to)
-			}
-			if err := os.Link(from, to); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
+		if err := snapshot.LinkFiles(pair[0], pair[1], b.split); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
 	}
 	b.report.CollectionsLinked++
@@ -218,14 +215,14 @@ func (b *builder) rebuild(ctx context.Context, nsid string, old *snapshot.Collec
 	}
 	var inputs [2]*input
 	for i, path := range paths {
-		in, err := openInput(path)
+		in, err := openInput(path, b.prev != nil && b.prev.Split())
 		if err != nil {
 			return c, err
 		}
 		defer in.close()
 		inputs[i] = in
 	}
-	outputs := [2]*snapshot.Writer{snapshot.NewWriter(next.DataPath(c)), snapshot.NewWriter(next.HiddenPath(c))}
+	outputs := [2]*snapshot.Writer{snapshot.NewWriter(next.DataPath(c), b.split), snapshot.NewWriter(next.HiddenPath(c), b.split)}
 	defer outputs[0].Abort()
 	defer outputs[1].Abort()
 	dirty := b.dirty[nsid]
@@ -269,9 +266,17 @@ func (b *builder) rebuild(ctx context.Context, nsid string, old *snapshot.Collec
 			if from == inputs[1] {
 				out = outputs[1]
 			}
-			// A touched account's records may continue into this frame.
-			continues := run.touched && string(did) == run.did
-			if out.AtBoundary() && !continues && b.untouched(from, d, events, dirty) {
+			if out.AtBoundary() && b.untouched(from, d, events, dirty) {
+				// The frame's records stay as they are. The first is
+				// the run's: an account touched before or after the
+				// frame keeps records in the collection.
+				if string(did) != run.did {
+					if err := endRun(); err != nil {
+						return c, err
+					}
+					run.did, run.records, run.touched = string(did), 0, false
+				}
+				run.records += from.file.Frames[from.next].Records
 				if err := out.Copy(from.file, from.next); err != nil {
 					return c, err
 				}
@@ -333,28 +338,43 @@ func (b *builder) rebuild(ctx context.Context, nsid string, old *snapshot.Collec
 		}
 		b.report.FramesEncoded += out.Encoded
 		b.report.FramesCopied += out.Copied
-		b.report.BytesWritten += out.Bytes
+		b.report.BytesWritten += out.Written
+		b.report.BytesLinked += out.Bytes - out.Written
 	}
 	c.Records, c.Bytes, c.Hidden = outputs[0].Records, outputs[0].Bytes, outputs[1].Records
 	return c, nil
 }
 
-// untouched reports whether the frame in starts holds no record of an
-// account this build concerns: one with events in the collection, or one
-// in dirty. Accounts are checked rather than keys so that every record of
-// a touched account passes through the merge, which counts them.
+// untouched reports whether the frame in starts can be copied as it is:
+// no event of this build falls in its key range, and no account in it is
+// in dirty, whose every record is removed or moves between files.
 //
-// The frame's accounts lie between its first DID and the next frame's
-// first DID. The file's last frame is open-ended, and besides ended with
-// the file instead of at a chosen record, so nothing may follow it.
+// The frame's keys run from its first record's to the next frame's first,
+// exclusive; its accounts lie between their DIDs, inclusive. The file's
+// last frame is open-ended, and besides ended with the file instead of at
+// a chosen record, so nothing may follow it.
+//
+// The merge must still learn, for every account with events in the
+// collection, whether it has records left. The records of a copied frame
+// do not pass through it, so a frame is only copied when that is known
+// without them: its first account is counted as having records (see
+// rebuild); an account with events that starts inside the frame has an
+// event in its range; the one exception would be the account the next
+// frame starts with, which may have records in this frame or not, so its
+// events stop the copy.
 func (b *builder) untouched(in *input, d *delta, events bool, dirty []string) bool {
-	end, bounded := in.frameEnd()
+	endDID, endRkey, bounded := in.frameEnd()
 	// Events are at or after the frame's first record.
-	if events && (!bounded || string(d.did) <= end) {
-		return false
+	if events {
+		if !bounded || compareKeys(d.did, d.rkey, []byte(endDID), []byte(endRkey)) < 0 {
+			return false
+		}
+		if string(d.did) == endDID && endDID != string(in.did) {
+			return false
+		}
 	}
 	i := sort.SearchStrings(dirty, string(in.did))
-	return i == len(dirty) || bounded && dirty[i] > end
+	return i == len(dirty) || bounded && dirty[i] > endDID
 }
 
 func compareKeys(did, rkey, otherDID, otherRkey []byte) int {

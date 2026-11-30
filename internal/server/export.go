@@ -28,7 +28,7 @@ type part struct {
 // open prepares a collection for export. after, when it names a record of
 // this collection, is the last record the client has.
 func open(snap *snapshot.Snapshot, c snapshot.Collection, after *snapshot.Key) (*part, error) {
-	f, err := snapshot.OpenFile(snap.DataPath(c))
+	f, err := snapshot.OpenFile(snap.DataPath(c), snap.Split())
 	if err != nil {
 		return nil, err
 	}
@@ -132,8 +132,15 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Open everything first: the response is then one snapshot's records
-	// even if a build replaces and removes it meanwhile.
+	// Hold the snapshot and open every index first: the response is then
+	// one snapshot's records even if a build replaces it meanwhile.
+	release, err := snap.Hold()
+	if err != nil {
+		s.Logger.Warn("export", "snapshot", snap.ID, "err", err)
+		writeError(w, http.StatusServiceUnavailable, "SnapshotUnavailable", "the snapshot is being replaced; retry")
+		return
+	}
+	defer release()
 	var parts []*part
 	defer func() {
 		for _, p := range parts {
@@ -168,7 +175,6 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	h.Set("Vary", "Accept-Encoding")
 
 	counted := &countingWriter{w: w}
-	var err error
 	switch accept := r.Header.Get("Accept-Encoding"); {
 	case strings.Contains(accept, "zstd"):
 		h.Set("Content-Encoding", "zstd")
@@ -211,7 +217,7 @@ func sendFrames(w io.Writer, parts []*part, end []byte) error {
 				return err
 			}
 		}
-		if _, err := io.Copy(w, p.file.From(p.from)); err != nil {
+		if err := copyFrom(w, p); err != nil {
 			return err
 		}
 	}
@@ -219,26 +225,49 @@ func sendFrames(w io.Writer, parts []*part, end []byte) error {
 	return err
 }
 
-// sendLines decodes the stored frames and writes their lines.
+// sendLines decodes the stored frames and writes their lines, one frame
+// at a time.
 func sendLines(w io.Writer, parts []*part, end []byte) error {
 	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
 	if err != nil {
 		return err
 	}
 	defer dec.Close()
+	var raw, lines []byte
 	for _, p := range parts {
 		if _, err := w.Write(p.lines); err != nil {
 			return err
 		}
-		if err := dec.Reset(p.file.From(p.from)); err != nil {
-			return err
-		}
-		if _, err := io.Copy(w, dec); err != nil {
-			return err
+		for i := p.from; i < len(p.file.Frames); i++ {
+			if raw, err = p.file.ReadFrame(i, raw); err != nil {
+				return err
+			}
+			if lines, err = dec.DecodeAll(raw, lines[:0]); err != nil {
+				return err
+			}
+			if _, err := w.Write(lines); err != nil {
+				return err
+			}
 		}
 	}
 	_, err = w.Write(end)
 	return err
+}
+
+// copyFrom writes a part's stored frames.
+func copyFrom(w io.Writer, p *part) error {
+	r := p.file.From(p.from)
+	defer closeReader(r)
+	_, err := io.Copy(w, r)
+	return err
+}
+
+// closeReader releases the frame file a split collection's reader has
+// open, when the export ends before it does.
+func closeReader(r io.Reader) {
+	if c, ok := r.(io.Closer); ok {
+		_ = c.Close()
+	}
 }
 
 // isNSID reports whether s has the form of an NSID: at least three segments
