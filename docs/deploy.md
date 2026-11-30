@@ -30,8 +30,15 @@ Exports answer 503 until it publishes.
 Watch `/alluvium/health`. It measures the age of the snapshot's last event,
 so it fails when builds fail and also when Jetstream stops receiving events.
 It also fails when the disk has less than 3 GiB free
-(`ALLUVIUM_MIN_FREE_MB`): a build from scratch or a format change needs
-about a snapshot's size, and the archive grows every day.
+(`ALLUVIUM_MIN_FREE_MB`), with `"problems": ["low_disk"]` instead of
+`"stale"`: exports still work then, but hourly builds (each under 1 GB)
+and the archive's growth are running out of room. The floor does not
+cover a build from scratch or a format change, which need about twice or
+once the snapshot respectively; check `df` against `du` of the snapshot
+before either.
+
+`/alluvium/status` shows free space and the decoded exports streaming,
+waiting and refused (`ALLUVIUM_EXPORT_CPU`, `ALLUVIUM_MAX_DECODED_EXPORTS`).
 
 ## Snapshot format
 

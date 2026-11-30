@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -37,15 +38,26 @@ type Server struct {
 	// MinFree is the free space on the snapshots' disk below which
 	// /alluvium/health fails. Zero means 3 GiB.
 	MinFree uint64
-	// MaxDecoded caps exports decoded on the fly (gzip or uncompressed),
-	// each of which keeps a core busy; zstd exports send stored bytes and
-	// are not counted. A request waits up to QueueWait for a slot, then is
-	// answered 503. Zero means 2 and 20 seconds; a negative MaxDecoded
-	// means no cap.
-	MaxDecoded int
-	QueueWait  time.Duration
+	// Exports decoded on the fly (gzip or uncompressed) cost CPU; zstd
+	// exports send stored bytes. CPUTokens bounds the frames being decoded
+	// and compressed at once, across all exports; an export holds a token
+	// for one frame, not while its client reads, and waiting exports take
+	// turns. Zero means 2.
+	CPUTokens int
+	// MaxDecoded caps decoded exports streaming at once, for memory.
+	// Exports of at most SmallExport records are not counted. Beyond the
+	// cap a request waits up to QueueWait, then is answered 503 with
+	// Retry-After. Zero means 16, 100,000 records and 20 seconds; a
+	// negative MaxDecoded means no cap. Keep QueueWait well under 30 s,
+	// where clients such as Contrail give up waiting for headers.
+	MaxDecoded  int
+	SmallExport uint64
+	QueueWait   time.Duration
 
+	cpu     chan struct{}
 	decoded chan struct{}
+	waiting atomic.Int64
+	busy    atomic.Uint64
 
 	started time.Time
 
@@ -76,11 +88,18 @@ func (s *Server) Handler() http.Handler {
 	if s.MinFree == 0 {
 		s.MinFree = 3 << 30
 	}
+	if s.CPUTokens <= 0 {
+		s.CPUTokens = 2
+	}
+	s.cpu = make(chan struct{}, s.CPUTokens)
 	if s.MaxDecoded == 0 {
-		s.MaxDecoded = 2
+		s.MaxDecoded = 16
 	}
 	if s.MaxDecoded > 0 {
 		s.decoded = make(chan struct{}, s.MaxDecoded)
+	}
+	if s.SmallExport == 0 {
+		s.SmallExport = 100_000
 	}
 	if s.QueueWait <= 0 {
 		s.QueueWait = 20 * time.Second
@@ -242,21 +261,25 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	age := time.Since(time.UnixMicro(snap.Manifest.TimeUS))
-	body := map[string]any{"age_seconds": age.Seconds(), "snapshot": snap.ID}
-	healthy := age <= s.MaxAge
+	// Why it is unhealthy: "stale" data, or "low_disk" (exports still
+	// work), or "disk_unknown".
+	problems := []string{}
+	if age > s.MaxAge {
+		problems = append(problems, "stale")
+	}
 	if free, err := freeSpace(s.Root); err != nil {
 		s.Logger.Warn("free space unknown", "err", err)
-		healthy = false
-	} else {
-		body["free_bytes"] = free
-		healthy = healthy && free >= s.MinFree
+		problems = append(problems, "disk_unknown")
+	} else if free < s.MinFree {
+		problems = append(problems, "low_disk")
 	}
 	status := http.StatusOK
-	if !healthy {
+	if len(problems) > 0 {
 		status = http.StatusServiceUnavailable
 	}
-	body["ok"] = healthy
-	writeJSON(w, status, body)
+	writeJSON(w, status, map[string]any{
+		"ok": len(problems) == 0, "problems": problems, "age_seconds": age.Seconds(), "snapshot": snap.ID,
+	})
 }
 
 // freeSpace is the space available to unprivileged users on dir's
@@ -302,5 +325,11 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	body["last_build"] = lastBuild
 	body["uptime_seconds"] = time.Since(s.started).Seconds()
 	body["exports"] = usage
+	if free, err := freeSpace(s.Root); err == nil {
+		body["free_bytes"] = free
+	}
+	body["decoded_exports"] = map[string]any{
+		"streaming": len(s.decoded), "waiting": s.waiting.Load(), "refused": s.busy.Load(),
+	}
 	writeJSON(w, http.StatusOK, body)
 }

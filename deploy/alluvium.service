@@ -11,6 +11,8 @@ Environment=GOMEMLIMIT=300MiB
 ExecStart=/opt/alluvium/bin/alluvium serve
 Restart=always
 RestartSec=5
+# Exports yield the CPU to Jetstream (default weight 100); the build runs at 20.
+CPUWeight=50
 MemoryHigh=400M
 MemoryMax=500M
 LimitNOFILE=65536
