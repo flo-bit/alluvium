@@ -601,6 +601,30 @@ func TestDecodedExportCap(t *testing.T) {
 	}
 }
 
+// By default only exports of more than 10,000 records count towards the
+// cap: medium ones do, so that many slow readers of them cannot add up
+// to more memory than the cap allows.
+func TestDecodedExportCapThreshold(t *testing.T) {
+	root := t.TempDir()
+	events := bigFixture()
+	for i := range 10_001 {
+		events = append(events, put(fmt.Sprintf("did:plc:%06d", i), "x.app.mid", "1"))
+	}
+	for i := range 10_000 {
+		events = append(events, put(fmt.Sprintf("did:plc:%06d", i), "x.app.small", "1"))
+	}
+	publish(t, root, events, time.Minute)
+	srv := newTestServer(t, &Server{Root: root, MaxDecoded: 1, QueueWait: 200 * time.Millisecond})
+	held := request(t, srv, "GET", "gzip", "collection=x.app.post")
+	defer func() { _ = held.Body.Close() }()
+	if code := drain(request(t, srv, "GET", "gzip", "collection=x.app.mid")); code != 503 {
+		t.Errorf("10,001 records beyond the cap: %d", code)
+	}
+	if code := drain(request(t, srv, "GET", "gzip", "collection=x.app.small")); code != 200 {
+		t.Errorf("10,000 records beyond the cap: %d", code)
+	}
+}
+
 // With one CPU token, a client that stops reading does not stop another
 // decoded export: the token is held per frame, not per response.
 func TestCPUTokensPerFrame(t *testing.T) {

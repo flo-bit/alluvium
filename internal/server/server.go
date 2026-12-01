@@ -44,10 +44,12 @@ type Server struct {
 	// for one frame, not while its client reads, and waiting exports take
 	// turns. Zero means 2.
 	CPUTokens int
-	// MaxDecoded caps decoded exports streaming at once, for memory.
-	// Exports of at most SmallExport records are not counted. Beyond the
+	// MaxDecoded caps decoded exports streaming at once, for memory: each
+	// holds a decoder and a few MiB of frame buffers for as long as its
+	// client reads. Exports of at most SmallExport records are not
+	// counted; a client reads them in seconds. Beyond the
 	// cap a request waits up to QueueWait, then is answered 503 with
-	// Retry-After. Zero means 16, 100,000 records and 20 seconds; a
+	// Retry-After. Zero means 16, 10,000 records and 20 seconds; a
 	// negative MaxDecoded means no cap. Keep QueueWait well under 30 s,
 	// where clients such as Contrail give up waiting for headers.
 	MaxDecoded  int
@@ -99,7 +101,7 @@ func (s *Server) Handler() http.Handler {
 		s.decoded = make(chan struct{}, s.MaxDecoded)
 	}
 	if s.SmallExport == 0 {
-		s.SmallExport = 100_000
+		s.SmallExport = 10_000
 	}
 	if s.QueueWait <= 0 {
 		s.QueueWait = 20 * time.Second

@@ -7,7 +7,7 @@
 | `GET /export?collection=A&collection=B[&after=<uri>]` | Current records of up to 100 collections |
 | `GET /collections` | The snapshot's head and every collection with its record count |
 | `GET /alluvium/head` | The snapshot being served: cursor, its time, excluded collections |
-| `GET /alluvium/health` | 200 while the snapshot's last event is under three hours old and the disk has room; otherwise 503 with `problems`: `stale`, `low_disk` |
+| `GET /alluvium/health` | 200 while the snapshot's last event is under three hours old and the disk has room; otherwise 503 with `problems`: `stale`, `low_disk` or `disk_unknown` |
 | `GET /alluvium/status` | Snapshot totals, the last build's report, export usage |
 | `/subscribe`, `/xrpc/network.bsky.jetstream.*`, `/status` | Stock Jetstream v2 |
 
@@ -63,7 +63,7 @@ If `ALLUVIUM_TOKENS_FILE` is set, `/export` and `/alluvium/status` need
 
 gzip and uncompressed exports share the CPU: they are decoded two frames
 at a time across all of them, so many at once each go slower. At most 16
-large ones (over 100,000 records) stream at once; another waits up to 20
+large ones (over 10,000 records) stream at once; another waits up to 20
 seconds and is then answered 503 `Busy` with `Retry-After`. zstd exports,
 small ones and HEAD requests are not limited.
 
