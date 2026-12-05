@@ -12,7 +12,12 @@ Before you start the services, set your own values:
 - `/etc/alluvium/jetstream.env`: `JETSTREAM_USER_AGENT`
 
 The contact is sent to the relay, the collection directories and every PDS
-a repo is downloaded from. The memory limits in the units and environment
+a repo is downloaded from.
+
+The Caddyfile answers 404 to Jetstream's `/status?account=…`, which
+verifies a whole repo in memory, and disallows `/status` in `robots.txt`:
+crawlers following the account links on its hosts tab ran Jetstream out
+of memory three times. The memory limits in the units and environment
 files are sized for a 4 GB host.
 
 | Path | |

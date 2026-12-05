@@ -7,6 +7,22 @@ backfill.example.com {
 		}
 	}
 
+	# Jetstream's status page verifies a whole repo for
+	# ?tab=accounts&account=<did>, holding it in memory. Crawlers following
+	# the account links on its hosts tab ran Jetstream out of memory.
+	@verify {
+		path /status
+		query account=*
+	}
+	handle @verify {
+		respond 404
+	}
+	handle /robots.txt {
+		respond "User-agent: *
+Disallow: /status
+"
+	}
+
 	# Everything else is the stock Jetstream v2 API: /subscribe,
 	# /xrpc/network.bsky.jetstream.*, /status.
 	handle {
