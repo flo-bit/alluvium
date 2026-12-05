@@ -3,7 +3,8 @@
 Fast backfill for Atmosphere records outside the Bluesky app.
 
 Ask for a collection and get every current record of it in one streamed
-response, then follow the live stream from the cursor it ends with.
+response. Then follow any Jetstream, such as the official one, from a few
+minutes before the `time_us` it ends with.
 
 ```sh
 curl -H 'Accept-Encoding: zstd' 'https://backfill.atmo.tools/export?collection=community.lexicon.calendar.event' | zstd -dc
@@ -27,7 +28,8 @@ small box. No uptime guarantees.
   collections.
 - `alluvium build` folds its events into a snapshot of all current records,
   every hour.
-- `alluvium serve` streams exports straight from the snapshot files.
+- `alluvium serve` streams exports straight from the snapshot files. It
+  is the only public service: the Jetstream fork is internal.
 
 ## Docs
 

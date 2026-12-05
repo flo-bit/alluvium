@@ -9,7 +9,13 @@
 | `GET /alluvium/head` | The snapshot being served: cursor, its time, excluded collections |
 | `GET /alluvium/health` | 200 while the snapshot's last event is under three hours old and the disk has room; otherwise 503 with `problems`: `stale`, `low_disk` or `disk_unknown` |
 | `GET /alluvium/status` | Snapshot totals, the last build's report, export usage |
-| `/subscribe`, `/xrpc/network.bsky.jetstream.*`, `/status` | Stock Jetstream v2 |
+
+Nothing else is public: the Jetstream the snapshots are built from is not.
+
+Every route sends `Access-Control-Allow-Origin: *` and exposes the
+`Alluvium-*`, `Retry-After`, `Content-Length` and `Content-Encoding`
+headers, so pages on any origin can `fetch` exports directly. No
+credentials; a preflight is answered 204.
 
 ## Export
 
@@ -27,20 +33,22 @@ ends the export:
 {"end":true,"cursor":51655620,"time_us":1794851843515262,"records":152700}
 ```
 
-Then subscribe to Jetstream on the same host with that cursor (also sent up
-front as `Alluvium-Cursor`, with `Alluvium-Time-Us` and `Alluvium-Snapshot`).
-The live stream replays from the cursor inclusively.
+`time_us` is when the snapshot's last event was witnessed. To stay
+current, follow any public Jetstream, such as the official
+`wss://jetstream.us-east.bsky.network/subscribe`, with `time_us` minus a
+few minutes as its cursor; replaying events you already have is harmless.
+The snapshot must be younger than that instance's replay window (36 hours
+on the official ones); `/alluvium/head` tells its time before you start.
 
-To follow a different Jetstream instance, such as the official one, use
-`time_us` as a timestamp cursor, minus a few minutes of margin: sequence
-numbers are per instance, time is not. The snapshot must then be younger
-than that instance's replay window (36 hours on the official ones);
-`/alluvium/head` tells its time before you start.
+`cursor` is the snapshot's position in this host's own archive, which is
+not public: it names the snapshot, nothing to subscribe with. Both are
+also sent up front as `Alluvium-Time-Us` and `Alluvium-Cursor`, with
+`Alluvium-Snapshot`.
 
 A response without the end line was cut short. Repeat the request with
 `after=<uri of the last record received>` and keep the first response's
-cursor. Resuming works across snapshots: records keep their order, and
-replaying from the first cursor reconciles whatever changed in between.
+`time_us`. Resuming works across snapshots: records keep their order, and
+replaying from the first `time_us` reconciles whatever changed in between.
 
 Between snapshots, an export still contains records that were deleted in the
 meantime, including those of deleted accounts. The replay removes them.

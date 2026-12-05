@@ -13,8 +13,8 @@ Restart=always
 RestartSec=5
 # Exports yield the CPU to Jetstream (default weight 100); the build runs at 20.
 CPUWeight=50
-MemoryHigh=400M
-MemoryMax=500M
+MemoryHigh=600M
+MemoryMax=700M
 LimitNOFILE=65536
 NoNewPrivileges=true
 ProtectSystem=strict

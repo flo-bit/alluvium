@@ -14,11 +14,13 @@ Before you start the services, set your own values:
 The contact is sent to the relay, the collection directories and every PDS
 a repo is downloaded from.
 
-The Caddyfile answers 404 to Jetstream's `/status?account=…`, which
-verifies a whole repo in memory, and disallows `/status` in `robots.txt`:
-crawlers following the account links on its hosts tab ran Jetstream out
-of memory three times. The memory limits in the units and environment
-files are sized for a 4 GB host.
+The Caddyfile sends everything to `alluvium serve`, which answers its own
+routes and 404 to anything else. Jetstream listens on `127.0.0.1:8080`
+for the hourly build only: its public API (`/subscribe`, `/status`) cost
+memory and CPU the box needs for exports, and its account status page ran
+it out of memory three times when crawlers found it. Caddy must not
+`encode`: alluvium chooses each export's encoding. The memory limits in
+the units and environment files are sized for a 4 GB host.
 
 | Path | |
 |---|---|

@@ -98,12 +98,38 @@ func (s *Server) Handler() http.Handler {
 		s.QueueWait = 20 * time.Second
 	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", handleLanding)
+	mux.HandleFunc("GET /robots.txt", handleRobots)
 	mux.HandleFunc("GET /export", s.handleExport)
 	mux.HandleFunc("GET /collections", s.handleCollections)
 	mux.HandleFunc("GET /alluvium/head", s.handleHead)
 	mux.HandleFunc("GET /alluvium/status", s.handleStatus)
 	mux.HandleFunc("GET /alluvium/health", s.handleHealth)
-	return mux
+	return cors(mux)
+}
+
+// cors lets pages on any origin read every route, without credentials:
+// browser apps load exports directly. A preflight is answered here.
+func cors(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Access-Control-Allow-Origin", "*")
+		h.Set("Access-Control-Expose-Headers",
+			"Alluvium-Cursor, Alluvium-Time-Us, Alluvium-Snapshot, Retry-After, Content-Length, Content-Encoding")
+		if r.Method == http.MethodOptions {
+			h.Set("Access-Control-Allow-Methods", "GET, HEAD")
+			if asked := r.Header.Get("Access-Control-Request-Headers"); asked != "" {
+				h.Set("Access-Control-Allow-Headers", asked)
+			} else {
+				h.Set("Access-Control-Allow-Headers", "Authorization")
+			}
+			h.Set("Access-Control-Max-Age", "86400")
+			h.Add("Vary", "Access-Control-Request-Headers")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

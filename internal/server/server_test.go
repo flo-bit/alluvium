@@ -738,3 +738,49 @@ func TestTokens(t *testing.T) {
 		t.Errorf("usage: %v", status["exports"])
 	}
 }
+
+// Every route may be read from any origin, without credentials, and a
+// preflight is answered without reaching the handlers.
+func TestCORS(t *testing.T) {
+	root := t.TempDir()
+	publish(t, root, fixture(), time.Minute)
+	srv := newTestServer(t, &Server{Root: root})
+	for _, path := range []string{"/export?collection=x.app.like", "/collections", "/alluvium/head", "/alluvium/health", "/alluvium/status", "/"} {
+		req, _ := http.NewRequest("GET", srv.URL+path, nil)
+		req.Header.Set("Origin", "https://app.example")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = drain(res)
+		if res.StatusCode != 200 || res.Header.Get("Access-Control-Allow-Origin") != "*" || res.Header.Get("Access-Control-Allow-Credentials") != "" {
+			t.Errorf("%s: %d %v", path, res.StatusCode, res.Header)
+		}
+		if exp := res.Header.Get("Access-Control-Expose-Headers"); !strings.Contains(exp, "Alluvium-Time-Us") || !strings.Contains(exp, "Retry-After") {
+			t.Errorf("%s: exposes %q", path, exp)
+		}
+	}
+	req, _ := http.NewRequest("OPTIONS", srv.URL+"/export?collection=x.app.like", nil)
+	req.Header.Set("Origin", "https://app.example")
+	req.Header.Set("Access-Control-Request-Method", "GET")
+	req.Header.Set("Access-Control-Request-Headers", "authorization, x-custom")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = drain(res)
+	h := res.Header
+	if res.StatusCode != 204 || h.Get("Access-Control-Allow-Origin") != "*" || h.Get("Access-Control-Allow-Methods") != "GET, HEAD" || h.Get("Access-Control-Allow-Headers") != "authorization, x-custom" {
+		t.Errorf("preflight: %d %v", res.StatusCode, h)
+	}
+	if code := drain(request(t, srv, "GET", "", "")); code != 400 {
+		t.Errorf("export without collection: %d", code)
+	}
+	res, err = http.Get(srv.URL + "/subscribe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if drain(res) != 404 {
+		t.Errorf("/subscribe: %d", res.StatusCode)
+	}
+}

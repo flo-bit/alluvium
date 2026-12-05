@@ -18,3 +18,6 @@
   exports stream at once; zstd exports are not limited.
 - Exports are zstd or uncompressed, never gzip. An uncompressed export is
   about six times the bytes of a zstd one.
+- There is no live stream here. Follow another Jetstream from the export's
+  `time_us`; its replay window (36 hours on the official ones) bounds how
+  old a snapshot you can start from.
