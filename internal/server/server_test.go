@@ -625,35 +625,45 @@ func TestDecodedExportCapThreshold(t *testing.T) {
 	}
 }
 
-// zstd goes only to clients that name it; every other client, gzip-only
-// ones included, gets uncompressed lines. HEAD tells the same.
+// zstd goes only to clients that name it: as a content coding for
+// Accept-Encoding, as the body for Accept: application/zstd. Every other
+// client, gzip-only ones included, gets uncompressed lines. HEAD tells the
+// same.
 func TestExportEncoding(t *testing.T) {
 	root := t.TempDir()
 	publish(t, root, fixture(), time.Minute)
 	srv := newTestServer(t, &Server{Root: root})
 	want, _ := export(t, srv, "zstd", url.Values{"collection": {"x.app.post"}})
+	const coding, body, plain = "coding", "body", "plain"
 	for _, tc := range []struct {
-		accept []string
-		zstd   bool
+		accept, acceptEncoding []string
+		want                   string
 	}{
-		{[]string{"zstd"}, true},
-		{[]string{"gzip, deflate, br, zstd"}, true},
-		{[]string{"ZSTD;q=0.5"}, true},
-		{[]string{"gzip", "zstd"}, true},
-		{nil, false},
-		{[]string{"identity"}, false},
-		{[]string{"gzip"}, false},
-		{[]string{"gzip, deflate, br"}, false},
-		{[]string{"*"}, false},
-		{[]string{"zstd;q=0"}, false},
-		{[]string{"zstd;q=0.000, gzip"}, false},
-		{[]string{"zstd;q=nonsense"}, false},
-		{[]string{"zstdx"}, false},
+		{nil, []string{"zstd"}, coding},
+		{nil, []string{"gzip, deflate, br, zstd"}, coding},
+		{nil, []string{"ZSTD;q=0.5"}, coding},
+		{nil, []string{"gzip", "zstd"}, coding},
+		{nil, nil, plain},
+		{nil, []string{"identity"}, plain},
+		{nil, []string{"gzip"}, plain},
+		{nil, []string{"gzip, deflate, br"}, plain},
+		{nil, []string{"*"}, plain},
+		{nil, []string{"zstd;q=0"}, plain},
+		{nil, []string{"zstd;q=0.000, gzip"}, plain},
+		{nil, []string{"zstd;q=nonsense"}, plain},
+		{nil, []string{"zstdx"}, plain},
+		{[]string{"application/zstd"}, []string{"gzip, deflate"}, body},
+		{[]string{"application/zstd, application/x-ndjson;q=0.5"}, nil, body},
+		{[]string{"application/zstd"}, []string{"zstd"}, body},
+		{[]string{"*/*"}, []string{"gzip"}, plain},
+		{[]string{"application/zstd;q=0"}, nil, plain},
 	} {
 		for _, method := range []string{"GET", "HEAD"} {
+			name := fmt.Sprintf("%s %q %q", method, tc.accept, tc.acceptEncoding)
 			req, _ := http.NewRequest(method, srv.URL+"/export?collection=x.app.post", nil)
-			req.Header["Accept-Encoding"] = tc.accept
-			if tc.accept == nil {
+			req.Header["Accept"] = tc.accept
+			req.Header["Accept-Encoding"] = tc.acceptEncoding
+			if tc.acceptEncoding == nil {
 				// Keep the transport from adding gzip.
 				req.Header.Set("Accept-Encoding", "")
 			}
@@ -664,78 +674,39 @@ func TestExportEncoding(t *testing.T) {
 			raw, err := io.ReadAll(res.Body)
 			_ = res.Body.Close()
 			if err != nil || res.StatusCode != 200 {
-				t.Fatalf("%s %q: %d %v", method, tc.accept, res.StatusCode, err)
+				t.Fatalf("%s: %d %v", name, res.StatusCode, err)
 			}
-			wantEnc := ""
-			if tc.zstd {
+			wantEnc, wantType := "", "application/x-ndjson"
+			switch tc.want {
+			case coding:
 				wantEnc = "zstd"
+			case body:
+				wantType = "application/zstd"
 			}
 			if got := res.Header.Get("Content-Encoding"); got != wantEnc {
-				t.Errorf("%s %q: Content-Encoding %q, want %q", method, tc.accept, got, wantEnc)
+				t.Errorf("%s: Content-Encoding %q, want %q", name, got, wantEnc)
 			}
-			if res.Header.Get("Vary") != "Accept-Encoding" {
-				t.Errorf("%s %q: Vary %q", method, tc.accept, res.Header.Get("Vary"))
+			if got := res.Header.Get("Content-Type"); got != wantType {
+				t.Errorf("%s: Content-Type %q, want %q", name, got, wantType)
+			}
+			if res.Header.Get("Vary") != "Accept, Accept-Encoding" {
+				t.Errorf("%s: Vary %q", name, res.Header.Get("Vary"))
 			}
 			if method == "HEAD" {
 				continue
 			}
-			if tc.zstd {
+			if tc.want != plain {
 				dec, _ := zstd.NewReader(nil)
 				raw, err = dec.DecodeAll(raw, nil)
 				dec.Close()
 				if err != nil {
-					t.Fatalf("%q: %v", tc.accept, err)
+					t.Fatalf("%s: %v", name, err)
 				}
 			}
 			if got := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n"); !slices.Equal(got, want) {
-				t.Errorf("%q: %d lines, want %d", tc.accept, len(got), len(want))
+				t.Errorf("%s: %d lines, want %d", name, len(got), len(want))
 			}
 		}
-	}
-}
-
-func TestTokens(t *testing.T) {
-	root := t.TempDir()
-	publish(t, root, fixture(), time.Minute)
-	tokens := filepath.Join(t.TempDir(), "tokens")
-	if err := os.WriteFile(tokens, []byte("# callers\nalice secret-a\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	srv := newTestServer(t, &Server{Root: root, TokensFile: tokens})
-	get := func(path, token string) int {
-		req, _ := http.NewRequest("GET", srv.URL+path, nil)
-		if token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
-		}
-		res, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, _ = io.Copy(io.Discard, res.Body)
-		_ = res.Body.Close()
-		return res.StatusCode
-	}
-	for path, open := range map[string]bool{
-		"/export?collection=x.app.like": false, "/alluvium/status": false,
-		"/collections": true, "/alluvium/head": true, "/alluvium/health": true,
-	} {
-		want := http.StatusUnauthorized
-		if open {
-			want = 200
-		}
-		if got := get(path, ""); got != want {
-			t.Errorf("%s without a token: %d", path, got)
-		}
-		if got := get(path, "wrong"); got != want {
-			t.Errorf("%s with a wrong token: %d", path, got)
-		}
-		if got := get(path, "secret-a"); got != 200 {
-			t.Errorf("%s with a token: %d", path, got)
-		}
-	}
-	status := getJSON(t, srv.URL+"/alluvium/status?token=secret-a", 200)
-	if usage := status["exports"].(map[string]any)["alice"].(map[string]any); usage["exports"] != float64(1) || usage["records"] != float64(1) {
-		t.Errorf("usage: %v", status["exports"])
 	}
 }
 

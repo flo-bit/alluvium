@@ -98,7 +98,8 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 // received> and keep the first response's cursor.
 //
 // Records are stored as zstd frames. A client that accepts zstd is sent
-// them as they are; any other client gets them decoded, uncompressed.
+// them as they are, as a content coding or as the body (see below); any
+// other client gets them decoded, uncompressed.
 // There is no gzip: compressing on the fly cost about a core per export.
 func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	name, ok := s.caller(w, r)
@@ -175,7 +176,13 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 		parts = append(parts, p)
 		records += p.records
 	}
-	decoded := !acceptsZstd(r.Header.Values("Accept-Encoding"))
+	// zstd comes as a content coding (Accept-Encoding: zstd), which
+	// browsers and curl decode, or as the body itself (Accept:
+	// application/zstd), for clients that decode frame by frame: Node's
+	// fetch decodes a zstd coding but can stop after the first frame
+	// without an error.
+	raw := accepts(r.Header.Values("Accept"), "application/zstd")
+	decoded := !raw && !accepts(r.Header.Values("Accept-Encoding"), "zstd")
 	if decoded && r.Method != http.MethodHead && records > s.SmallExport {
 		release, ok := s.admit(w, r, name, collections)
 		if !ok {
@@ -189,14 +196,17 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	h := w.Header()
 	h.Set("Content-Type", "application/x-ndjson")
+	if raw {
+		h.Set("Content-Type", "application/zstd")
+	}
 	h.Set("Alluvium-Cursor", fmt.Sprint(m.Cursor))
 	h.Set("Alluvium-Time-Us", fmt.Sprint(m.TimeUS))
 	h.Set("Alluvium-Snapshot", snap.ID)
 	h.Set("Cache-Control", "no-store")
-	h.Set("Vary", "Accept-Encoding")
+	h.Set("Vary", "Accept, Accept-Encoding")
 
 	counted := &countingWriter{w: w, rc: http.NewResponseController(w), timeout: s.WriteTimeout}
-	if !decoded {
+	if !decoded && !raw {
 		h.Set("Content-Encoding", "zstd")
 	}
 	switch {
@@ -305,21 +315,23 @@ func sendLines(w io.Writer, parts []*part, end []byte) error {
 	return err
 }
 
-// acceptsZstd reports whether Accept-Encoding lists zstd with a weight
-// above zero. Every other client gets uncompressed lines: "*" and gzip
-// do not count, so zstd goes only to clients that name it.
-func acceptsZstd(values []string) bool {
+// accepts reports whether an Accept or Accept-Encoding header lists
+// value with a weight above zero. Wildcards do not count: zstd goes only
+// to clients that name it.
+func accepts(values []string, value string) bool {
 	for _, v := range values {
 		for _, item := range strings.Split(v, ",") {
-			coding, params, _ := strings.Cut(item, ";")
-			if !strings.EqualFold(strings.TrimSpace(coding), "zstd") {
+			name, params, _ := strings.Cut(item, ";")
+			if !strings.EqualFold(strings.TrimSpace(name), value) {
 				continue
 			}
 			weight := 1.0
-			if k, q, ok := strings.Cut(strings.TrimSpace(params), "="); ok && strings.EqualFold(strings.TrimSpace(k), "q") {
-				var err error
-				if weight, err = strconv.ParseFloat(strings.TrimSpace(q), 64); err != nil {
-					weight = 0
+			for _, param := range strings.Split(params, ";") {
+				if k, q, ok := strings.Cut(strings.TrimSpace(param), "="); ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+					var err error
+					if weight, err = strconv.ParseFloat(strings.TrimSpace(q), 64); err != nil {
+						weight = 0
+					}
 				}
 			}
 			return weight > 0

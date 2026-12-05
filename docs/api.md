@@ -81,12 +81,17 @@ curl 'https://backfill.atmo.tools/export?collection=community.lexicon.calendar.e
 
 Uncompressed is about six times the bytes (275 MB against 33 MB for
 `community.lexicon.calendar.event`). Ask for zstd if your client decodes
-a stream of many frames: `zstd -d`, Go's `klauspost/compress`, Chrome and
-Firefox do. **Node's `fetch` and `node:zlib` (as of 24.15) do not**: they
-stop after the first frame without an error, which looks like an export
-cut short. Decode frame by frame there (Contrail's alluvium adapter does),
-or leave zstd out. Either way, check the record count against the end
-line.
+a stream of many frames: `zstd -d`, Go's `klauspost/compress`, Chrome,
+Firefox and Safari do. **Node's and Cloudflare Workers' `fetch` do not
+reliably**: depending on the version they pass the stream through
+undecoded, or stop after the first frame or partway without an error,
+which looks like an export cut short. There, send
+`Accept: application/zstd` instead: the response is the same frames as
+the body (`Content-Type: application/zstd`, no `Content-Encoding`), which
+no client decodes on its own. Split it into frames (each is complete:
+header, blocks with their sizes, optional checksum) and decode each with
+`zlib.zstdDecompressSync`, as Contrail's alluvium adapter does. Either
+way, check the record count against the end line.
 
 At most 32 large uncompressed exports (over 10,000 records) stream at once,
 for memory; another waits up to 20 seconds and is then answered 503 `Busy`
