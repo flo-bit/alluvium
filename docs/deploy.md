@@ -42,8 +42,9 @@ cover a build from scratch or a format change, which need about twice or
 once the snapshot respectively; check `df` against `du` of the snapshot
 before either.
 
-`/alluvium/status` shows free space and the decoded exports streaming,
-waiting and refused (`ALLUVIUM_EXPORT_CPU`, `ALLUVIUM_MAX_DECODED_EXPORTS`).
+`/alluvium/status` shows free space and the uncompressed exports
+streaming, waiting and refused (`decoded_exports`; the cap is
+`ALLUVIUM_MAX_DECODED_EXPORTS`, 32).
 
 ## Snapshot format
 
@@ -122,7 +123,7 @@ before:
 | What it rewrites (format 1) | 5.2 GB in 575 collections; 2.6 GB in 32,400 hard-linked |
 | Frames it re-encodes | 28% of the changed collections' frames; the rest are copied |
 | Export, zstd | 1 GB/s of stored bytes (1.7M `fm.teal.feed.play` records in 0.15 s) |
-| Export, gzip | 300 MB/s of JSON, one core |
+| Export, uncompressed | 1.1 GB/s of JSON, one core (5.2 GB of `fm.teal.feed.play` in 4.6 s, 3.7 CPU-seconds) |
 
 The 18:07 build of 2026-11-30 (215,000 events, 443 collections changed),
 replayed on the Mac from the same snapshot: before this change (format 1,

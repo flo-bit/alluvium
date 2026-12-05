@@ -61,16 +61,26 @@ If `ALLUVIUM_TOKENS_FILE` is set, `/export` and `/alluvium/status` need
 
 ## Compression
 
-gzip and uncompressed exports share the CPU: they are decoded two frames
-at a time across all of them, so many at once each go slower. At most 16
-large ones (over 10,000 records) stream at once; another waits up to 20
-seconds and is then answered 503 `Busy` with `Retry-After`. zstd exports,
-small ones and HEAD requests are not limited.
+Snapshots store each collection as a run of independent zstd frames. A
+request with `zstd` in `Accept-Encoding` gets those bytes as they are; any
+other gets uncompressed JSON lines. There is no gzip: compressing on the
+fly cost a core per export.
 
-Send `Accept-Encoding: zstd` if your client can decode a zstd stream of many
-frames: the snapshot stores exactly that, and the response is the stored
-bytes. `zstd -d` and Go's `klauspost/compress` can; check yours.
-**Node cannot**: `fetch` and `node:zlib` (as of 24.15) stop after the first
-frame without an error, which looks like an export cut short. Use gzip
-there, which is also what `fetch` asks for by default. For gzip, or no
-compression, the server decodes and re-encodes on the fly.
+```sh
+curl -H 'Accept-Encoding: zstd' 'https://backfill.atmo.tools/export?collection=community.lexicon.calendar.event' | zstd -dc > events.ndjson
+curl 'https://backfill.atmo.tools/export?collection=community.lexicon.calendar.event' > events.ndjson
+```
+
+Uncompressed is about six times the bytes (275 MB against 33 MB for
+`community.lexicon.calendar.event`). Ask for zstd if your client decodes
+a stream of many frames: `zstd -d`, Go's `klauspost/compress`, Chrome and
+Firefox do. **Node's `fetch` and `node:zlib` (as of 24.15) do not**: they
+stop after the first frame without an error, which looks like an export
+cut short. Decode frame by frame there (Contrail's alluvium adapter does),
+or leave zstd out. Either way, check the record count against the end
+line.
+
+At most 32 large uncompressed exports (over 10,000 records) stream at once,
+for memory; another waits up to 20 seconds and is then answered 503 `Busy`
+with `Retry-After`. zstd exports, small ones and HEAD requests are not
+limited.

@@ -98,17 +98,16 @@ func runServe(ctx context.Context, logger *slog.Logger, args []string) error {
 
 	writeTimeout := fs.Duration("write-timeout", envDuration("ALLUVIUM_WRITE_TIMEOUT", 2*time.Minute), "end an export whose client accepts nothing for this long")
 	minFreeMB := fs.Int("min-free-mb", envInt("ALLUVIUM_MIN_FREE_MB", 3072), "free space on the snapshots' disk below which /alluvium/health fails, in MiB")
-	cpuTokens := fs.Int("export-cpu", envInt("ALLUVIUM_EXPORT_CPU", 2), "frames of gzip and uncompressed exports decoded at once, across all exports")
-	maxDecoded := fs.Int("max-decoded-exports", envInt("ALLUVIUM_MAX_DECODED_EXPORTS", 16), "large gzip and uncompressed exports streaming at once; -1 for no cap")
+	maxDecoded := fs.Int("max-decoded-exports", envInt("ALLUVIUM_MAX_DECODED_EXPORTS", 32), "large uncompressed exports streaming at once; -1 for no cap")
 	_ = fs.Parse(args)
-	if *minFreeMB <= 0 || *cpuTokens <= 0 || *maxDecoded == 0 || *maxDecoded < -1 {
-		return errors.New("serve: -min-free-mb and -export-cpu must be positive, -max-decoded-exports positive or -1")
+	if *minFreeMB <= 0 || *maxDecoded == 0 || *maxDecoded < -1 {
+		return errors.New("serve: -min-free-mb must be positive, -max-decoded-exports positive or -1")
 	}
 
 	srv := &server.Server{
 		Root: *snapshots, Logger: logger.With("component", "http"), TokensFile: *tokens,
 		MaxAge: *maxAge, WriteTimeout: *writeTimeout,
-		MinFree: uint64(*minFreeMB) << 20, CPUTokens: *cpuTokens, MaxDecoded: *maxDecoded,
+		MinFree: uint64(*minFreeMB) << 20, MaxDecoded: *maxDecoded,
 	}
 	httpServer := &http.Server{Addr: *addr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 

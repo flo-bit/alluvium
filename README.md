@@ -6,7 +6,13 @@ Ask for a collection and get every current record of it in one streamed
 response, then follow the live stream from the cursor it ends with.
 
 ```sh
-curl --compressed 'https://backfill.atmo.tools/export?collection=community.lexicon.calendar.event'
+curl -H 'Accept-Encoding: zstd' 'https://backfill.atmo.tools/export?collection=community.lexicon.calendar.event' | zstd -dc
+```
+
+Without `zstd`, the same lines come uncompressed:
+
+```sh
+curl 'https://backfill.atmo.tools/export?collection=community.lexicon.calendar.event'
 ```
 
 This is a prototype: the API may change, and the public instance is one

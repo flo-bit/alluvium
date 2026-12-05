@@ -1,7 +1,6 @@
 package server
 
 import (
-	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -95,15 +94,19 @@ func newTestServer(t *testing.T, s *Server) *httptest.Server {
 	return srv
 }
 
-// export fetches an export with the given encoding ("" for none) and
-// returns its lines and headers.
-func export(t *testing.T, srv *httptest.Server, encoding string, query url.Values) ([]string, http.Header) {
+// export fetches an export with the given Accept-Encoding ("" for none)
+// and returns its lines and headers. Only "zstd" is answered compressed.
+func export(t *testing.T, srv *httptest.Server, accept string, query url.Values) ([]string, http.Header) {
 	t.Helper()
 	req, _ := http.NewRequest("GET", srv.URL+"/export?"+query.Encode(), nil)
-	// Setting the header also stops the transport from decoding gzip itself.
-	req.Header.Set("Accept-Encoding", encoding)
-	if encoding == "" {
+	// Setting the header also stops the transport from asking for gzip.
+	req.Header.Set("Accept-Encoding", accept)
+	if accept == "" {
 		req.Header.Set("Accept-Encoding", "identity")
+	}
+	encoding := ""
+	if accept == "zstd" {
+		encoding = "zstd"
 	}
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -126,10 +129,6 @@ func export(t *testing.T, srv *httptest.Server, encoding string, query url.Value
 		}
 		defer dec.Close()
 		body = dec
-	case "gzip":
-		if body, err = gzip.NewReader(res.Body); err != nil {
-			t.Fatal(err)
-		}
 	}
 	raw, err := io.ReadAll(body)
 	if err != nil {
@@ -218,7 +217,8 @@ func testExport(t *testing.T, format int) {
 		t.Errorf("headers %v", header)
 	}
 
-	// Every encoding carries the same lines.
+	// Every encoding carries the same lines; gzip-only clients get them
+	// uncompressed.
 	for _, encoding := range []string{"gzip", ""} {
 		if got, _ := export(t, srv, encoding, all); !slices.Equal(got, lines) {
 			t.Errorf("encoding %q: different lines", encoding)
@@ -561,7 +561,7 @@ func TestDecodedExportCap(t *testing.T) {
 	s := &Server{Root: root, MaxDecoded: 1, SmallExport: 1000, QueueWait: 300 * time.Millisecond}
 	srv := newTestServer(t, s)
 
-	// A gzip export whose client does not read holds the one slot.
+	// An uncompressed export whose client does not read holds the one slot.
 	held := request(t, srv, "GET", "gzip", "collection=x.app.post")
 	defer func() { _ = held.Body.Close() }()
 
@@ -597,7 +597,7 @@ func TestDecodedExportCap(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if code := drain(request(t, srv, "GET", "gzip", "collection=x.app.post")); code != 200 {
-		t.Errorf("gzip after the slot freed: %d", code)
+		t.Errorf("after the slot freed: %d", code)
 	}
 }
 
@@ -625,27 +625,72 @@ func TestDecodedExportCapThreshold(t *testing.T) {
 	}
 }
 
-// With one CPU token, a client that stops reading does not stop another
-// decoded export: the token is held per frame, not per response.
-func TestCPUTokensPerFrame(t *testing.T) {
+// zstd goes only to clients that name it; every other client, gzip-only
+// ones included, gets uncompressed lines. HEAD tells the same.
+func TestExportEncoding(t *testing.T) {
 	root := t.TempDir()
-	publish(t, root, bigFixture(), time.Minute)
-	srv := newTestServer(t, &Server{Root: root, CPUTokens: 1})
-	stalled := request(t, srv, "GET", "gzip", "collection=x.app.post")
-	defer func() { _ = stalled.Body.Close() }()
-	time.Sleep(200 * time.Millisecond)
-	done := make(chan []string)
-	go func() {
-		lines, _ := export(t, srv, "gzip", url.Values{"collection": {"x.app.post"}})
-		done <- lines
-	}()
-	select {
-	case lines := <-done:
-		if _, end := records(t, lines); end.Records != 100_000 {
-			t.Errorf("records %d", end.Records)
+	publish(t, root, fixture(), time.Minute)
+	srv := newTestServer(t, &Server{Root: root})
+	want, _ := export(t, srv, "zstd", url.Values{"collection": {"x.app.post"}})
+	for _, tc := range []struct {
+		accept []string
+		zstd   bool
+	}{
+		{[]string{"zstd"}, true},
+		{[]string{"gzip, deflate, br, zstd"}, true},
+		{[]string{"ZSTD;q=0.5"}, true},
+		{[]string{"gzip", "zstd"}, true},
+		{nil, false},
+		{[]string{"identity"}, false},
+		{[]string{"gzip"}, false},
+		{[]string{"gzip, deflate, br"}, false},
+		{[]string{"*"}, false},
+		{[]string{"zstd;q=0"}, false},
+		{[]string{"zstd;q=0.000, gzip"}, false},
+		{[]string{"zstd;q=nonsense"}, false},
+		{[]string{"zstdx"}, false},
+	} {
+		for _, method := range []string{"GET", "HEAD"} {
+			req, _ := http.NewRequest(method, srv.URL+"/export?collection=x.app.post", nil)
+			req.Header["Accept-Encoding"] = tc.accept
+			if tc.accept == nil {
+				// Keep the transport from adding gzip.
+				req.Header.Set("Accept-Encoding", "")
+			}
+			res, err := http.DefaultTransport.RoundTrip(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := io.ReadAll(res.Body)
+			_ = res.Body.Close()
+			if err != nil || res.StatusCode != 200 {
+				t.Fatalf("%s %q: %d %v", method, tc.accept, res.StatusCode, err)
+			}
+			wantEnc := ""
+			if tc.zstd {
+				wantEnc = "zstd"
+			}
+			if got := res.Header.Get("Content-Encoding"); got != wantEnc {
+				t.Errorf("%s %q: Content-Encoding %q, want %q", method, tc.accept, got, wantEnc)
+			}
+			if res.Header.Get("Vary") != "Accept-Encoding" {
+				t.Errorf("%s %q: Vary %q", method, tc.accept, res.Header.Get("Vary"))
+			}
+			if method == "HEAD" {
+				continue
+			}
+			if tc.zstd {
+				dec, _ := zstd.NewReader(nil)
+				raw, err = dec.DecodeAll(raw, nil)
+				dec.Close()
+				if err != nil {
+					t.Fatalf("%q: %v", tc.accept, err)
+				}
+			}
+			if got := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n"); !slices.Equal(got, want) {
+				t.Errorf("%q: %d lines, want %d", tc.accept, len(got), len(want))
+			}
 		}
-	case <-time.After(20 * time.Second):
-		t.Fatal("a stalled client held the CPU token")
 	}
 }
 

@@ -1,12 +1,11 @@
 package server
 
 import (
-	"bytes"
-	"compress/gzip"
 	"fmt"
 	"io"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -99,8 +98,8 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 // received> and keep the first response's cursor.
 //
 // Records are stored as zstd frames. A client that accepts zstd is sent
-// them as they are; for gzip or no compression they are decoded on the
-// way out.
+// them as they are; any other client gets them decoded, uncompressed.
+// There is no gzip: compressing on the fly cost about a core per export.
 func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	name, ok := s.caller(w, r)
 	if !ok {
@@ -136,7 +135,6 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	accept := r.Header.Get("Accept-Encoding")
 	// An excluded collection is refused rather than exported empty: a
 	// client must not take it for a collection without records.
 	for _, c := range collections {
@@ -177,7 +175,7 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 		parts = append(parts, p)
 		records += p.records
 	}
-	decoded := !strings.Contains(accept, "zstd")
+	decoded := !acceptsZstd(r.Header.Values("Accept-Encoding"))
 	if decoded && r.Method != http.MethodHead && records > s.SmallExport {
 		release, ok := s.admit(w, r, name, collections)
 		if !ok {
@@ -198,21 +196,15 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	h.Set("Vary", "Accept-Encoding")
 
 	counted := &countingWriter{w: w, rc: http.NewResponseController(w), timeout: s.WriteTimeout}
+	if !decoded {
+		h.Set("Content-Encoding", "zstd")
+	}
 	switch {
 	case r.Method == http.MethodHead:
-		if !decoded {
-			h.Set("Content-Encoding", "zstd")
-		} else if strings.Contains(accept, "gzip") {
-			h.Set("Content-Encoding", "gzip")
-		}
 	case !decoded:
-		h.Set("Content-Encoding", "zstd")
 		err = sendFrames(counted, parts, end)
-	case strings.Contains(accept, "gzip"):
-		h.Set("Content-Encoding", "gzip")
-		err = s.sendLines(counted, parts, end, true)
 	default:
-		err = s.sendLines(counted, parts, end, false)
+		err = sendLines(counted, parts, end)
 	}
 
 	s.mu.Lock()
@@ -276,106 +268,64 @@ func (s *Server) admit(w http.ResponseWriter, r *http.Request, name string, coll
 		s.Logger.Warn("export refused: busy", "caller", name, "collections", collections, "streaming", len(s.decoded))
 		w.Header().Set("Retry-After", "30")
 		writeError(w, http.StatusServiceUnavailable, "Busy",
-			"too many large gzip and uncompressed exports at once; retry, or ask for zstd")
+			"too many large uncompressed exports at once; retry, or ask for zstd")
 		return nil, false
 	case <-r.Context().Done():
 		return nil, false
 	}
 }
 
-// lineEncoder turns stored frames into what a decoded export sends: their
-// lines, gzipped or not. Its methods do the CPU work and return bytes that
-// stay valid until the next call; the caller writes them.
-type lineEncoder struct {
-	dec       *zstd.Decoder
-	gz        *gzip.Writer // nil: no compression
-	out       bytes.Buffer
-	raw, text []byte
-}
-
-func newLineEncoder(gzipped bool) (*lineEncoder, error) {
+// sendLines decodes the stored frames and writes their lines. Decoding
+// runs at about 700 MB/s of JSON per core on the production box, faster
+// than the network can take it, so it needs no CPU limit of its own.
+func sendLines(w io.Writer, parts []*part, end []byte) error {
 	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
 	if err != nil {
-		return nil, err
-	}
-	e := &lineEncoder{dec: dec}
-	if gzipped {
-		e.gz, _ = gzip.NewWriterLevel(&e.out, gzip.BestSpeed)
-	}
-	return e, nil
-}
-
-// lines encodes lines; final ends the gzip stream.
-func (e *lineEncoder) lines(lines []byte, final bool) ([]byte, error) {
-	if e.gz == nil {
-		return lines, nil
-	}
-	e.out.Reset()
-	if _, err := e.gz.Write(lines); err != nil {
-		return nil, err
-	}
-	var err error
-	if final {
-		err = e.gz.Close()
-	} else {
-		// A sync flush per frame: the client gets each frame as it is
-		// ready, at a cost of a few bytes.
-		err = e.gz.Flush()
-	}
-	return e.out.Bytes(), err
-}
-
-// frame encodes frame i of f.
-func (e *lineEncoder) frame(f *snapshot.File, i int) ([]byte, error) {
-	var err error
-	if e.raw, err = f.ReadFrame(i, e.raw); err != nil {
-		return nil, err
-	}
-	if e.text, err = e.dec.DecodeAll(e.raw, e.text[:0]); err != nil {
-		return nil, err
-	}
-	return e.lines(e.text, false)
-}
-
-// sendLines decodes the stored frames and writes their lines, gzipped if
-// asked. The work on each frame happens under one of the server's CPU
-// tokens and the write without it, so a slow client holds no CPU from
-// others, and exports waiting for a token take turns frame by frame.
-func (s *Server) sendLines(w io.Writer, parts []*part, end []byte, gzipped bool) error {
-	e, err := newLineEncoder(gzipped)
-	if err != nil {
 		return err
 	}
-	defer e.dec.Close()
-	write := func(work func() ([]byte, error)) error {
-		var data []byte
-		if err := s.withCPU(func() (err error) { data, err = work(); return err }); err != nil {
-			return err
-		}
-		if len(data) == 0 {
-			return nil
-		}
-		_, err := w.Write(data)
-		return err
-	}
+	defer dec.Close()
+	var raw, text []byte
 	for _, p := range parts {
-		if err := write(func() ([]byte, error) { return e.lines(p.lines, false) }); err != nil {
+		if _, err := w.Write(p.lines); err != nil {
 			return err
 		}
 		for i := p.from; i < len(p.file.Frames); i++ {
-			if err := write(func() ([]byte, error) { return e.frame(p.file, i) }); err != nil {
+			if raw, err = p.file.ReadFrame(i, raw); err != nil {
+				return err
+			}
+			if text, err = dec.DecodeAll(raw, text[:0]); err != nil {
+				return err
+			}
+			if _, err := w.Write(text); err != nil {
 				return err
 			}
 		}
 	}
-	return write(func() ([]byte, error) { return e.lines(end, true) })
+	_, err = w.Write(end)
+	return err
 }
 
-// withCPU runs f under one of the server's CPU tokens.
-func (s *Server) withCPU(f func() error) error {
-	s.cpu <- struct{}{}
-	defer func() { <-s.cpu }()
-	return f()
+// acceptsZstd reports whether Accept-Encoding lists zstd with a weight
+// above zero. Every other client gets uncompressed lines: "*" and gzip
+// do not count, so zstd goes only to clients that name it.
+func acceptsZstd(values []string) bool {
+	for _, v := range values {
+		for _, item := range strings.Split(v, ",") {
+			coding, params, _ := strings.Cut(item, ";")
+			if !strings.EqualFold(strings.TrimSpace(coding), "zstd") {
+				continue
+			}
+			weight := 1.0
+			if k, q, ok := strings.Cut(strings.TrimSpace(params), "="); ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+				var err error
+				if weight, err = strconv.ParseFloat(strings.TrimSpace(q), 64); err != nil {
+					weight = 0
+				}
+			}
+			return weight > 0
+		}
+	}
+	return false
 }
 
 // copyFrom writes a part's stored frames.

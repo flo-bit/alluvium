@@ -38,25 +38,20 @@ type Server struct {
 	// MinFree is the free space on the snapshots' disk below which
 	// /alluvium/health fails. Zero means 3 GiB.
 	MinFree uint64
-	// Exports decoded on the fly (gzip or uncompressed) cost CPU; zstd
-	// exports send stored bytes. CPUTokens bounds the frames being decoded
-	// and compressed at once, across all exports; an export holds a token
-	// for one frame, not while its client reads, and waiting exports take
-	// turns. Zero means 2.
-	CPUTokens int
-	// MaxDecoded caps decoded exports streaming at once, for memory: each
-	// holds a decoder and a few MiB of frame buffers for as long as its
-	// client reads. Exports of at most SmallExport records are not
-	// counted; a client reads them in seconds. Beyond the
-	// cap a request waits up to QueueWait, then is answered 503 with
-	// Retry-After. Zero means 16, 10,000 records and 20 seconds; a
+	// MaxDecoded caps uncompressed exports streaming at once, for memory:
+	// a zstd export sends stored bytes, but an uncompressed one is decoded
+	// on the way out and holds a decoder and frame buffers, about 4 MB, for
+	// as long as its client reads. Decoding itself is cheap (about 0.15
+	// CPU-seconds per 100 MB of JSON on the production box) and needs no
+	// limit. Exports of at most SmallExport records are not counted; a
+	// client reads them in seconds. Beyond the cap a request waits up to QueueWait, then is answered 503 with
+	// Retry-After. Zero means 32, 10,000 records and 20 seconds; a
 	// negative MaxDecoded means no cap. Keep QueueWait well under 30 s,
 	// where clients such as Contrail give up waiting for headers.
 	MaxDecoded  int
 	SmallExport uint64
 	QueueWait   time.Duration
 
-	cpu     chan struct{}
 	decoded chan struct{}
 	waiting atomic.Int64
 	busy    atomic.Uint64
@@ -90,12 +85,8 @@ func (s *Server) Handler() http.Handler {
 	if s.MinFree == 0 {
 		s.MinFree = 3 << 30
 	}
-	if s.CPUTokens <= 0 {
-		s.CPUTokens = 2
-	}
-	s.cpu = make(chan struct{}, s.CPUTokens)
 	if s.MaxDecoded == 0 {
-		s.MaxDecoded = 16
+		s.MaxDecoded = 32
 	}
 	if s.MaxDecoded > 0 {
 		s.decoded = make(chan struct{}, s.MaxDecoded)

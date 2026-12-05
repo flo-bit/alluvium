@@ -14,6 +14,7 @@
   record read from the archive decodes, so a build from scratch includes it.
 - A build reads through the Jetstream client, which holds a whole archive
   segment (about 270 MB) in memory while replaying sealed history.
-- There are no per-caller rate limits. Exports decoded on the fly (gzip or
-  uncompressed) share two cores' worth of decoding, and at most 16 large
-  ones stream at once.
+- There are no per-caller rate limits. At most 32 large uncompressed
+  exports stream at once; zstd exports are not limited.
+- Exports are zstd or uncompressed, never gzip. An uncompressed export is
+  about six times the bytes of a zstd one.
