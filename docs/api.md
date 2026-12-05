@@ -9,6 +9,7 @@
 | `GET /alluvium/head` | The snapshot being served: cursor, its time, excluded collections |
 | `GET /alluvium/health` | 200 while the snapshot's last event is under three hours old and the disk has room; otherwise 503 with `problems`: `stale`, `low_disk` or `disk_unknown` |
 | `GET /alluvium/status` | Snapshot totals, the last build's report, export usage |
+| `GET /`, `GET /robots.txt` | A short landing page; crawlers are kept off `/export` |
 
 Nothing else is public: the Jetstream the snapshots are built from is not.
 
@@ -92,6 +93,9 @@ no client decodes on its own. Split it into frames (each is complete:
 header, blocks with their sizes, optional checksum) and decode each with
 `zlib.zstdDecompressSync`, as Contrail's alluvium adapter does. Either
 way, check the record count against the end line.
+Python's `requests` and urllib3 2.0–2.5 offer zstd when `zstandard` is
+installed but fail to decode it; upgrade urllib3 to 2.6 or later, or send
+`Accept-Encoding: gzip` to get plain lines.
 
 At most 32 large uncompressed exports (over 10,000 records) stream at once,
 for memory; another waits up to 20 seconds and is then answered 503 `Busy`

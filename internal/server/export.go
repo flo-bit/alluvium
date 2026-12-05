@@ -91,11 +91,11 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 //
 //	{"end":true,"cursor":N,"time_us":T,"records":M}
 //
-// N is a cursor on the source Jetstream: subscribe from it to continue
-// live. T is when that event was witnessed; any Jetstream instance can be
-// followed from a little before T instead. A response without the end
-// line was cut short; resume with ?after=<uri of the last record
-// received> and keep the first response's cursor.
+// N is the snapshot's position in this host's own archive and only names
+// the snapshot. T is when its last event was witnessed: follow any
+// Jetstream from a little before T. A response without the end line was
+// cut short; resume with ?after=<uri of the last record received> and
+// keep the first response's T.
 //
 // Records are stored as zstd frames. A client that accepts zstd is sent
 // them as they are, as a content coding or as the body (see below); any
