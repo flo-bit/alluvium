@@ -79,7 +79,9 @@ new backfill.
 discovery. The public instance excludes, besides the Bluesky collections,
 `ban.jesse.singal` (random-byte spam), `dev.sensorthings.observationBatch`
 (a sensor-reading firehose) and `com.mapdok.location` (one account's bulk
-import), to fit its disk. Adding a pattern takes effect at the next build; the snapshot
+import), to fit its disk. It also lists them in Jetstream's
+`JETSTREAM_INGEST_DENY_COLLECTIONS`, so a burst in one of them is not archived
+only for every build to read and drop it. Adding a pattern takes effect at the next build; the snapshot
 before it, which still holds the collection, is removed by the build after.
 Removing a pattern, so the collection is served again, needs a build from
 scratch (an hourly build refuses until then):
