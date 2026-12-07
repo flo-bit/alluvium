@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -63,6 +62,9 @@ type Server struct {
 	tokens   map[string]string // token -> name
 	tokensAt time.Time
 	usage    map[string]*Usage
+
+	collMu  sync.Mutex
+	collDoc atomic.Pointer[collectionsDoc]
 }
 
 // Usage is one caller's export activity since start.
@@ -245,28 +247,6 @@ func (s *Server) handleHead(w http.ResponseWriter, _ *http.Request) {
 	if snap, ok := s.serving(w); ok {
 		writeJSON(w, http.StatusOK, head(snap))
 	}
-}
-
-func (s *Server) handleCollections(w http.ResponseWriter, _ *http.Request) {
-	snap, ok := s.serving(w)
-	if !ok {
-		return
-	}
-	type count struct {
-		NSID    string `json:"nsid"`
-		Records uint64 `json:"records"`
-	}
-	counts := []count{}
-	for _, c := range snap.Manifest.Collections {
-		if c.Records > 0 {
-			counts = append(counts, count{c.NSID, c.Records})
-		}
-	}
-	// Largest first; the manifest's NSID order breaks ties.
-	sort.SliceStable(counts, func(i, j int) bool { return counts[i].Records > counts[j].Records })
-	body := head(snap)
-	body["collections"] = counts
-	writeJSON(w, http.StatusOK, body)
 }
 
 // handleHealth is 200 while the snapshot's last event is younger than

@@ -9,7 +9,7 @@
 | `GET /alluvium/head` | The snapshot being served: cursor, its time, excluded collections |
 | `GET /alluvium/health` | 200 while the snapshot's last event is under three hours old and the disk has room; otherwise 503 with `problems`: `stale`, `low_disk` or `disk_unknown` |
 | `GET /alluvium/status` | Snapshot totals, the last build's report, export usage |
-| `GET /`, `GET /robots.txt` | A short landing page; crawlers are kept off `/export` |
+| `GET /`, `GET /robots.txt` | A short landing page; crawlers are kept off `/export` and `/collections` |
 
 Nothing else is public: the Jetstream the snapshots are built from is not.
 
@@ -56,6 +56,14 @@ meantime, including those of deleted accounts. The replay removes them.
 
 Moderation labels are not applied. Accounts that are deactivated, suspended
 or taken down at their PDS are left out.
+
+`GET /collections` lists every collection with records, largest first,
+with the fields of `/alluvium/head`. It is built once per snapshot, so
+it changes at most hourly: it comes zstd-compressed to a request with
+`zstd` in `Accept-Encoding` (about 0.3 MB instead of 2.6 MB) and
+uncompressed otherwise, with `Cache-Control: public, max-age=60` and an
+`ETag` per snapshot and encoding; send it back as `If-None-Match` to get
+304 until the next build.
 
 `GET /collections` and `/alluvium/head` report `excludes`, the collections
 this host does not carry, so an absent collection is not mistaken for an
